@@ -46,7 +46,7 @@ impl Field {
 
 // A nested pointer can refer back to a property at the root. Renaming
 // that property in isolation would silently change the client's contract.
-fn contains_reference(value: &Value, depth: usize) -> bool {
+pub(super) fn contains_reference(value: &Value, depth: usize) -> bool {
     if depth > 32 {
         return true;
     }

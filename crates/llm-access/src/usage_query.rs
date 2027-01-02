@@ -16,7 +16,7 @@ use axum::{
 use llm_access_core::{
     store::{
         KiroLatencyRankingQuery, ProxyTrafficQuery, UsageAnalyticsStore, UsageChartPoint,
-        UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventSource,
+        UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventScan, UsageEventSource,
         UsageEventStatusKind, UsageMetricsQuery, DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS,
     },
     usage::{UsageEvent, UsageUpstreamRequest},
@@ -43,6 +43,9 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 pub(crate) struct ListUsageEventsRequest {
     #[serde(default)]
     review_routes: bool,
+    /// Only clients that understand HTTP 202 should opt in.
+    #[serde(default)]
+    progressive: bool,
     #[serde(default)]
     harness: Option<String>,
     #[serde(default)]
@@ -503,6 +506,7 @@ async fn list_usage_events(
     request: ListUsageEventsRequest,
     provider_type: Option<&str>,
 ) -> Response {
+    let progressive = request.progressive;
     let query = match normalize_usage_query(request, provider_type) {
         Ok(query) => query,
         Err(message) => {
@@ -510,8 +514,27 @@ async fn list_usage_events(
             return (StatusCode::BAD_REQUEST, message).into_response();
         },
     };
-    match state.usage_analytics_store.list_usage_events(query).await {
-        Ok(page) => Json(response_from_page(page, usage_retention_days(&state))).into_response(),
+    let store = &state.usage_analytics_store;
+    let scan = if progressive
+        && query.source.includes_archive()
+        && (query.review_routes || query.harness.is_some())
+    {
+        store.scan_usage_events(query).await
+    } else {
+        store
+            .list_usage_events(query)
+            .await
+            .map(|page| UsageEventScan::Ready(Box::new(page)))
+    };
+    match scan {
+        Ok(UsageEventScan::Ready(page)) => {
+            Json(response_from_page(*page, usage_retention_days(&state))).into_response()
+        },
+        Ok(UsageEventScan::Pending { completed, segments }) => (
+            StatusCode::ACCEPTED,
+            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+            Json(serde_json::json!({"archive_scan":{"completed":completed,"segments":segments}})),
+        ).into_response(),
         Err(err) => {
             tracing::error!(provider_type, error = ?err, "failed to list usage events");
             (

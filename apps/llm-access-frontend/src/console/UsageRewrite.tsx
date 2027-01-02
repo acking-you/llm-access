@@ -9,7 +9,7 @@ function delta(info: HarnessInfo) {
 }
 
 function phase(info: HarnessInfo) {
-  if (info.decision) return info.decision.label;
+  if (info.id === "unknown" && info.rewrite) return "通用首块模板";
   if (info.rewrite?.version === 2) return "统一身份";
   if (info.rewrite) return "首块替换";
   if (info.changed) return info.skills && !info.base ? "Skill 精简" : "指令精简";
@@ -26,9 +26,11 @@ export function HarnessSummary({info}: {info: HarnessInfo}) {
     <span className="harness-summary" data-impact={info.decision?.blocked ? "blocked" : info.changed ? (info.saved ? "less" : "changed") : "none"}
       title={info.changed ? `${formatBytes(info.before)} → ${formatBytes(info.after)}` : info.retained || info.reason}>
       {info.changed && <Replace size={12} aria-hidden />}
-      <span>{phase(info)}{info.changed && ` ${delta(info)}`}</span>
+      <span>{info.decision?.label ?? phase(info)}{info.changed && ` ${delta(info)}`}</span>
       {info.native && <span className="harness-tool-summary" data-error={!!info.native.failure}>
-        {info.native.failure ? "工具还原异常" : `工具 ${info.native.mapped}/${info.native.total} · 还原 ${info.native.restored}`}
+        {info.native.failure ? "工具还原异常" : info.native.custom
+          ? `内置 ${info.native.mapped} · 自定义 ${info.native.custom} · 还原 ${info.native.restored}`
+          : `工具 ${info.native.mapped}/${info.native.total} · 还原 ${info.native.restored}`}
       </span>}
       {source && <span className="harness-source-label">
         {label && other?.mark && <img src={`/harness/${other.mark}.svg`} alt="" width={12} height={12}/>}
@@ -102,7 +104,7 @@ export function UsageRewrite({info, detail}: {info: HarnessInfo; detail: JsonObj
         {rewrite && <div className="harness-policy"><ShieldCheck size={14} aria-hidden />
           <span>首个系统块 <ArrowRight size={12} aria-hidden /> 固定模板。首块中无标记的追加文字一并替换。保留已标记的项目指令、后续指令和 developer 内容。</span>
         </div>}
-      </div> : info.mark && <p className="harness-unchanged">{info.retained || "没有改写记录"}</p>}
+      </div> : (info.mark || info.retained) && <p className="harness-unchanged">{info.retained || "没有改写记录"}</p>}
     </>
   );
 }

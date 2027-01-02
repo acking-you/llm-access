@@ -54,8 +54,8 @@ use super::{
     usage::{
         AdminLegacyKiroProxyMigration, KiroLatencyRankingQuery, KiroLatencyRankingSnapshot,
         ProxyTrafficQuery, ProxyTrafficSnapshot, UsageChartPoint, UsageEventPage, UsageEventQuery,
-        UsageFilterOptions, UsageMetricsQuery, UsageMetricsSnapshot, UsageRollupApplyReport,
-        UsageRollupBatch,
+        UsageEventScan, UsageFilterOptions, UsageMetricsQuery, UsageMetricsSnapshot,
+        UsageRollupApplyReport, UsageRollupBatch,
     },
 };
 use crate::{provider::ProviderType, usage::UsageEvent};
@@ -704,6 +704,18 @@ pub trait UsageAnalyticsStore: Send + Sync {
         &self,
         query: UsageEventQuery,
     ) -> impl std::future::Future<Output = anyhow::Result<UsageEventPage>> + Send;
+
+    /// Bounded interactive read. Stores without an archive use one pass.
+    fn scan_usage_events(
+        &self,
+        query: UsageEventQuery,
+    ) -> impl std::future::Future<Output = anyhow::Result<UsageEventScan>> + Send {
+        async move {
+            self.list_usage_events(query)
+                .await
+                .map(|page| UsageEventScan::Ready(Box::new(page)))
+        }
+    }
 
     /// Load one settled usage event.
     fn get_usage_event(

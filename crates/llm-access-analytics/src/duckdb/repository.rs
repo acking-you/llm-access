@@ -14,7 +14,8 @@ use llm_access_core::{
         native::{UsageAnalyticsStore, UsageEventSink},
         KiroLatencyRankingQuery, KiroLatencyRankingSnapshot, ProxyTrafficQuery,
         ProxyTrafficSnapshot, UsageChartPoint, UsageEventInspection, UsageEventPage,
-        UsageEventQuery, UsageFilterOptions, UsageMetricsQuery, UsageMetricsSnapshot,
+        UsageEventQuery, UsageEventScan, UsageFilterOptions, UsageMetricsQuery,
+        UsageMetricsSnapshot,
     },
     usage::UsageEvent,
 };
@@ -171,6 +172,7 @@ impl DuckDbUsageRepository {
                 state: Box::new(Mutex::new(TieredDuckDbUsageState {
                     active_path,
                     credit_days: Default::default(),
+                    archive_totals: Default::default(),
                     next_sequence,
                     active_has_rows,
                     active_writer: None,
@@ -409,30 +411,59 @@ impl DuckDbUsageRepository {
 }
 
 #[cfg(feature = "duckdb-runtime")]
-impl UsageAnalyticsStore for DuckDbUsageRepository {
-    async fn list_usage_events(&self, query: UsageEventQuery) -> anyhow::Result<UsageEventPage> {
+impl DuckDbUsageRepository {
+    pub(super) async fn read_page(
+        &self,
+        query: UsageEventQuery,
+        budget: Option<std::time::Duration>,
+    ) -> anyhow::Result<UsageEventScan> {
         let inner = Arc::clone(&self.inner);
+        // Dropping the HTTP read closes the receiver. The blocking thread
+        // finishes its current DuckDB operation, then stops between files.
+        let (cancel, _read_guard) = tokio::sync::oneshot::channel();
         task::spawn_blocking(move || match inner.as_ref() {
             DuckDbUsageRepositoryInner::Single {
                 state, ..
             } => {
-                let path = {
-                    let state = state
-                        .lock()
-                        .map_err(|_| anyhow!("single duckdb state lock poisoned"))?;
-                    state.path.clone()
-                };
+                let path = state
+                    .lock()
+                    .map_err(|_| anyhow!("single duckdb state lock poisoned"))?
+                    .path
+                    .clone();
                 list_usage_events_from_path(&path, &query)
+                    .map(|page| UsageEventScan::Ready(Box::new(page)))
             },
             DuckDbUsageRepositoryInner::Tiered {
-                config,
                 state,
                 catalog_backend,
                 ..
-            } => list_usage_events_from_tiered(config, state, catalog_backend.as_ref(), &query),
+            } => list_usage_events_from_tiered(
+                state,
+                catalog_backend.as_ref(),
+                &query,
+                budget,
+                &cancel,
+            ),
         })
         .await
         .context("duckdb usage event list task failed")?
+    }
+}
+
+#[cfg(feature = "duckdb-runtime")]
+impl UsageAnalyticsStore for DuckDbUsageRepository {
+    async fn list_usage_events(&self, query: UsageEventQuery) -> anyhow::Result<UsageEventPage> {
+        match self.read_page(query, None).await? {
+            UsageEventScan::Ready(page) => Ok(*page),
+            UsageEventScan::Pending {
+                ..
+            } => Err(anyhow!("unexpected incomplete unbounded usage read")),
+        }
+    }
+
+    async fn scan_usage_events(&self, query: UsageEventQuery) -> anyhow::Result<UsageEventScan> {
+        self.read_page(query, Some(std::time::Duration::from_secs(4)))
+            .await
     }
 
     async fn get_usage_event(&self, event_id: &str) -> anyhow::Result<Option<UsageEvent>> {

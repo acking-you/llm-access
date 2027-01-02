@@ -123,6 +123,12 @@ pub struct UnknownPolicy {
     /// Fixed admission outcome, independent of the actual Kiro wire receipt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kiro_mapping: Option<&'static str>,
+    /// Validated custom declarations. The remaining declarations have native
+    /// mappings.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub kiro_custom: usize,
+    #[serde(skip)]
+    pending: Option<Box<PendingTemplate>>,
     /// The first rejected declaration, with no user-defined fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kiro_blocker: Option<ToolBlocker>,
@@ -203,7 +209,18 @@ impl UnknownPolicy {
     }
 }
 
-impl HarnessReport {
+/// First eligible text boundary on the original protocol. The Responses
+/// adapter can concatenate adjacent instructions. A digest and length let
+/// us verify exactly the original prefix without retaining any of the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingTemplate {
+    slot: SystemSlot,
+    part: Option<usize>,
+    bytes: usize,
+    digest: [u8; 32],
+}
+
+impl Analysis {
     /// Record the presence of system instructions independently of identity.
     pub fn observe_unknown(
         &mut self,
@@ -211,8 +228,10 @@ impl HarnessReport {
         model: Option<&str>,
         availability_probe: bool,
     ) {
-        if self.id == "unknown" {
-            self.unknown_policy = Some(UnknownPolicy {
+        if self.report.id == "unknown" {
+            self.report.unknown_policy = Some(UnknownPolicy {
+                pending: self.pending.take(),
+                kiro_custom: 0,
                 source,
                 blocked: false,
                 availability_probe,
@@ -222,6 +241,52 @@ impl HarnessReport {
                 model: model.filter(|m| prompt::safe_model(m)).map(str::to_owned),
             });
         }
+    }
+}
+
+impl HarnessReport {
+    /// Only a request with a fully verified custom tool catalog can use
+    /// this neutral first-block template. Never infer a client family or
+    /// compact an unknown skill dialect. Do not touch developer or later
+    /// system messages, even after a protocol adapter has joined them.
+    pub fn apply_verified_client_template(
+        &mut self,
+        request: &mut Value,
+        responses: bool,
+    ) -> Result<(), &'static str> {
+        let policy = self.unknown_policy.as_mut().ok_or("instructions")?;
+        let model = policy.model.as_deref().ok_or("instructions")?;
+        let pending = policy.pending.take().ok_or("instructions")?;
+        let pointer = if responses {
+            if !matches!(pending.slot, SystemSlot::Instructions | SystemSlot::Input(_)) {
+                return Err("instructions");
+            }
+            "/system".to_owned()
+        } else {
+            pending.slot.pointer(pending.part)
+        };
+        let Some(Value::String(text)) = request.pointer_mut(&pointer) else {
+            return Err("instructions");
+        };
+        let mut first = text.get(..pending.bytes).ok_or("instructions")?.to_owned();
+        let digest: [u8; 32] = Sha256::digest(first.as_bytes()).into();
+        if pending.digest != digest
+            || (text.len() != pending.bytes
+                && (!responses || text.as_bytes().get(pending.bytes) != Some(&b'\n')))
+        {
+            return Err("instructions");
+        }
+        let edit = prompt::apply(&mut first, None, Some(model), pending.slot, pending.part);
+        if let Some(receipt) = edit.base {
+            text.replace_range(..pending.bytes, &first);
+            self.base_blocks = 1;
+            self.rewrite = Some(receipt);
+            self.bytes_before = pending.bytes;
+            self.bytes_after = first.len();
+        } else {
+            self.retained = Some("preserved");
+        }
+        Ok(())
     }
 
     /// Enforce a policy only for the unknown category. A client hint never
@@ -252,6 +317,7 @@ pub struct Analysis {
     /// Attribution plus accounting for instruction slots already visited.
     pub report: HarnessReport,
     known: Option<DetectedHarness>,
+    pending: Option<Box<PendingTemplate>>,
     remaining: usize,
     primary_seen: bool,
     model: Option<String>,
@@ -263,6 +329,7 @@ impl Analysis {
         let mut result = Self {
             report: HarnessReport::default(),
             known: None,
+            pending: None,
             remaining: MAX_INSTRUCTION_BYTES,
             primary_seen: false,
             model: None,
@@ -392,7 +459,7 @@ impl Analysis {
     /// the fixed template. Never promote a developer slot, tool result or
     /// later system update into that position.
     pub fn rewrite(&mut self, text: &mut String, system: Option<SystemSlot>, part: Option<usize>) {
-        let (Some(known), Some(slot)) = (self.known, system) else { return };
+        let Some(slot) = system else { return };
         if self.primary_seen {
             return;
         }
@@ -408,10 +475,21 @@ impl Analysis {
             return;
         }
         self.primary_seen = true;
+        let Some(known) = self.known else {
+            if self.report.id == "unknown" && self.report.direct_functions {
+                self.pending = Some(Box::new(PendingTemplate {
+                    slot,
+                    part,
+                    bytes: text.len(),
+                    digest: Sha256::digest(text.as_bytes()).into(),
+                }));
+            }
+            return;
+        };
         let before = raw.len();
         let outer_whitespace = text.len() - before;
         self.report.retained = Some(if self.model.is_some() { "preserved" } else { "no_model" });
-        let edit = prompt::apply(text, known, self.model.as_deref(), slot, part);
+        let edit = prompt::apply(text, Some(known), self.model.as_deref(), slot, part);
         if edit.base.is_none() && !edit.skills {
             return;
         }

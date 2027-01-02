@@ -1,15 +1,17 @@
 //! Usage-event read path: list/get/totals across active+archived tiers,
 //! page planning, chart points, and row decoders.
 
-use std::{path::Path, sync::Mutex};
+use std::{path::Path, sync::Mutex, time::Duration};
 
+mod archive;
 use anyhow::{anyhow, Context};
+pub(super) use archive::ArchiveTotals;
 use duckdb::OptionalExt;
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType, RouteStrategy},
     store::{
-        UsageChartPoint, UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventSource,
-        UsageEventStatusKind, UsageEventTotals, UsageFilterOptions,
+        UsageChartPoint, UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventScan,
+        UsageEventSource, UsageEventStatusKind, UsageEventTotals, UsageFilterOptions,
     },
     usage::{UsageEvent, UsageRetryDetails, UsageStreamDetails, UsageTiming, UsageUpstreamRequest},
 };
@@ -23,8 +25,7 @@ use super::{
     util::{i64_to_usize, usize_to_i64},
     ArchivedUsageSegment, DuckDbUsageRepository, TieredDuckDbUsageConfig, TieredDuckDbUsageState,
     TieredUsageCatalogBackend, TieredUsagePageFetch, TieredUsagePartition,
-    TieredUsagePartitionKind, UsageEventDetailObjectRef, UsageEventDetailRow,
-    USAGE_EVENT_PAGE_MAX_LIMIT,
+    UsageEventDetailObjectRef, UsageEventDetailRow, USAGE_EVENT_PAGE_MAX_LIMIT,
 };
 use crate::usage_catalog::UsageCatalogSegmentMatch;
 
@@ -103,6 +104,17 @@ impl UsageGroups {
             self.unknown.insert(group.signature.clone(), group);
         }
     }
+    fn add_reviews(&mut self, counts: &llm_access_core::store::UsageReviewRoutes) {
+        let totals = &mut self.reviews;
+        totals.reused = totals.reused.saturating_add(counts.reused);
+        totals.dispatched = totals.dispatched.saturating_add(counts.dispatched);
+        totals.grok_build = totals.grok_build.saturating_add(counts.grok_build);
+        totals.succeeded = totals.succeeded.saturating_add(counts.succeeded);
+        totals.stopped = totals.stopped.saturating_add(counts.stopped);
+        totals.limited = totals.limited.saturating_add(counts.limited);
+        totals.unverified = totals.unverified.saturating_add(counts.unverified);
+    }
+
     fn finish(self) -> Vec<llm_access_core::store::UnknownHarnessGroup> {
         let mut groups: Vec<_> = self.unknown.into_values().collect();
         groups.sort_by_key(|g| std::cmp::Reverse((g.request_count, g.last_seen_ms)));
@@ -115,6 +127,17 @@ fn fetch_usage_event_totals_from_conn(
     query: &UsageEventQuery,
     groups: &mut UsageGroups,
 ) -> anyhow::Result<UsageEventTotals> {
+    let (totals, reviews) = read_totals(conn, query, |group| groups.merge(group))?;
+    groups.add_reviews(&reviews);
+    Ok(totals)
+}
+
+fn read_totals(
+    conn: &duckdb::Connection,
+    query: &UsageEventQuery,
+    mut on_group: impl FnMut(llm_access_core::store::UnknownHarnessGroup),
+) -> anyhow::Result<(UsageEventTotals, llm_access_core::store::UsageReviewRoutes)> {
+    let mut reviews = llm_access_core::store::UsageReviewRoutes::default();
     let breakdown = query.harness.as_ref().is_some_and(|h| h.overview());
     let sql = usage_event_totals_sql(conn, breakdown, query.review_routes)?;
     let mut stmt = conn.prepare(&sql).context("prepare usage event totals")?;
@@ -146,7 +169,7 @@ fn fetch_usage_event_totals_from_conn(
         };
         merge_usage_event_totals(&mut totals, &part);
         if breakdown {
-            groups.merge(llm_access_core::store::UnknownHarnessGroup {
+            on_group(llm_access_core::store::UnknownHarnessGroup {
                 signature: row.get(7)?,
                 last_seen_ms: row.get(8)?,
                 example_event_id: row.get(9)?,
@@ -160,7 +183,7 @@ fn fetch_usage_event_totals_from_conn(
         }
         if query.review_routes {
             let base = if breakdown { 15 } else { 7 };
-            let counts = &mut groups.reviews;
+            let counts = &mut reviews;
             for (offset, total) in [
                 &mut counts.reused,
                 &mut counts.dispatched,
@@ -177,7 +200,7 @@ fn fetch_usage_event_totals_from_conn(
             }
         }
     }
-    Ok(totals)
+    Ok((totals, reviews))
 }
 #[cfg(feature = "duckdb-runtime")]
 fn fetch_usage_event_summaries_from_conn(
@@ -214,12 +237,14 @@ fn fetch_usage_event_summaries_from_conn(
         .context("collect duckdb usage events")
 }
 #[cfg(feature = "duckdb-runtime")]
-pub fn list_usage_events_from_tiered(
-    config: &TieredDuckDbUsageConfig,
+pub(super) fn list_usage_events_from_tiered(
     state: &Mutex<TieredDuckDbUsageState>,
     catalog_backend: &TieredUsageCatalogBackend,
     query: &UsageEventQuery,
-) -> anyhow::Result<UsageEventPage> {
+    budget: Option<Duration>,
+    cancel: &tokio::sync::oneshot::Sender<()>,
+) -> anyhow::Result<UsageEventScan> {
+    let started = std::time::Instant::now();
     let safe_limit = query.limit.min(USAGE_EVENT_PAGE_MAX_LIMIT);
     let safe_offset = query.offset;
     let mut total = 0usize;
@@ -244,18 +269,36 @@ pub fn list_usage_events_from_tiered(
             partitions.push(TieredUsagePartition {
                 path: active_path,
                 count,
-                totals: partition_totals,
-                kind: TieredUsagePartitionKind::Active,
             });
         }
     }
 
     if query.source.includes_archive() {
-        for partition in archived_usage_partitions_for_query(config, catalog_backend, query, &mut groups)? {
-            let count = partition.count;
-            total = total.saturating_add(count);
-            merge_usage_event_totals(&mut totals, &partition.totals);
-            partitions.push(partition);
+        let cache = state
+            .lock()
+            .map_err(|_| anyhow!("tiered duckdb state lock poisoned"))?
+            .archive_totals
+            .clone();
+        let segments = archived_segment_matches_for_query(catalog_backend, query)?;
+        let count = segments.len();
+        let mut scan = archive::Scan::new(&cache, query, budget, started);
+        for (index, part) in segments.into_iter().enumerate() {
+            anyhow::ensure!(!cancel.is_closed(), "usage read cancelled");
+            let Some(partition_totals) = scan.read(&part, &mut groups)? else {
+                return Ok(UsageEventScan::Pending {
+                    completed: index,
+                    segments: count,
+                });
+            };
+            let rows = partition_totals.event_count;
+            if rows > 0 {
+                total = total.saturating_add(rows);
+                merge_usage_event_totals(&mut totals, &partition_totals);
+                partitions.push(TieredUsagePartition {
+                    path: part.segment.archive_path,
+                    count: rows,
+                });
+            }
         }
     }
 
@@ -266,15 +309,9 @@ pub fn list_usage_events_from_tiered(
             safe_limit,
         );
         for fetch in plan {
+            anyhow::ensure!(!cancel.is_closed(), "usage read cancelled");
             let partition = &partitions[fetch.partition_index];
-            let conn = match partition.kind {
-                TieredUsagePartitionKind::Active => {
-                    DuckDbUsageRepository::open_read_only_conn(&partition.path)?
-                },
-                TieredUsagePartitionKind::Archive => {
-                    DuckDbUsageRepository::open_read_only_conn(&partition.path)?
-                },
-            };
+            let conn = DuckDbUsageRepository::open_read_only_conn(&partition.path)?;
             let reverse_offset = partition
                 .count
                 .saturating_sub(fetch.local_newest_offset.saturating_add(fetch.limit));
@@ -285,7 +322,7 @@ pub fn list_usage_events_from_tiered(
         }
     }
 
-    Ok(UsageEventPage {
+    Ok(UsageEventScan::Ready(Box::new(UsageEventPage {
         review_routes: query.review_routes.then_some(groups.reviews),
         unknown_harnesses: groups.finish(),
         total,
@@ -294,7 +331,7 @@ pub fn list_usage_events_from_tiered(
         has_more: safe_offset.saturating_add(events.len()) < total,
         totals,
         events,
-    })
+    })))
 }
 #[cfg(feature = "duckdb-runtime")]
 pub fn plan_tiered_usage_page_fetches<I>(
@@ -336,43 +373,6 @@ where
     }
 
     fetches
-}
-#[cfg(feature = "duckdb-runtime")]
-fn archived_usage_partitions_for_query(
-    _config: &TieredDuckDbUsageConfig,
-    catalog_backend: &TieredUsageCatalogBackend,
-    query: &UsageEventQuery,
-    groups: &mut UsageGroups,
-) -> anyhow::Result<Vec<TieredUsagePartition>> {
-    let mut partitions = Vec::new();
-    for segment_match in archived_segment_matches_for_query(catalog_backend, query)? {
-        let segment = ArchivedUsageSegment::from(segment_match.segment.clone());
-        let totals = if !query.review_routes
-            && query.harness.is_none()
-            && segment_fully_inside(&segment, query)
-        {
-            segment_match.matching_totals.clone().map(Into::into)
-        } else {
-            None
-        };
-        let totals = match totals {
-            Some(totals) => totals,
-            None => {
-                let conn = DuckDbUsageRepository::open_read_only_conn(&segment.archive_path)?;
-                fetch_usage_event_totals_from_conn(&conn, query, groups)?
-            },
-        };
-        let count = totals.event_count;
-        if count > 0 {
-            partitions.push(TieredUsagePartition {
-                path: segment.archive_path,
-                count,
-                totals,
-                kind: TieredUsagePartitionKind::Archive,
-            });
-        }
-    }
-    Ok(partitions)
 }
 #[cfg(feature = "duckdb-runtime")]
 pub fn archived_segment_matches_for_query(

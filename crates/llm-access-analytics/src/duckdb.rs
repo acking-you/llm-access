@@ -13,8 +13,6 @@ use std::{
 #[cfg(all(test, feature = "duckdb-runtime"))]
 use anyhow::Context;
 #[cfg(feature = "duckdb-runtime")]
-use llm_access_core::store::UsageEventTotals;
-#[cfg(feature = "duckdb-runtime")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "duckdb-runtime")]
@@ -624,6 +622,7 @@ pub struct TieredDuckDbUsageConfig {
 struct TieredDuckDbUsageState {
     active_path: PathBuf,
     credit_days: credits::ClosedDays,
+    archive_totals: Arc<Mutex<query::ArchiveTotals>>,
     next_sequence: u64,
     active_has_rows: bool,
     active_writer: Option<PersistentUsageWriter>,
@@ -667,18 +666,9 @@ struct ArchivedUsageSegment {
 
 #[cfg(feature = "duckdb-runtime")]
 #[derive(Debug, Clone)]
-enum TieredUsagePartitionKind {
-    Active,
-    Archive,
-}
-
-#[cfg(feature = "duckdb-runtime")]
-#[derive(Debug, Clone)]
 struct TieredUsagePartition {
     path: PathBuf,
     count: usize,
-    totals: UsageEventTotals,
-    kind: TieredUsagePartitionKind,
 }
 
 #[cfg(feature = "duckdb-runtime")]

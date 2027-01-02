@@ -8,17 +8,56 @@ use std::{
 
 use serde_json::Value;
 
-use super::{compatible_history, rules, Binding, Conversation, Plan, ToolBridge};
+use super::{
+    client::ClientFunction, compatible_history, rules, Binding, Conversation, Plan, ToolBridge,
+};
 
-/// Stores reviewed rules and accepted parameter names/types only. The
-/// admission check does not clone or retain any message, schema or argument.
+/// The proof lives only for this request. No argument, prompt, user-defined
+/// tool name or schema is included in its Usage receipt.
 #[derive(Clone)]
-pub struct VerifiedCatalog(Arc<[Binding]>);
+pub struct VerifiedCatalog(Arc<[Declaration]>);
+
+enum Declaration {
+    Native(Binding),
+    Client(ClientFunction),
+}
+
+impl Declaration {
+    fn source(&self) -> &str {
+        match self {
+            Self::Native(b) => b.source,
+            Self::Client(c) => &c.source,
+        }
+    }
+    fn wire(&self) -> &str {
+        match self {
+            Self::Native(b) => &b.qualified,
+            Self::Client(c) => &c.qualified,
+        }
+    }
+    fn target(&self) -> &str {
+        match self {
+            Self::Native(b) => b.target,
+            Self::Client(c) => &c.qualified,
+        }
+    }
+    fn check_call(&self, name: &str, input: &Value) -> Result<bool, &'static str> {
+        match self {
+            Self::Native(b) => b.check_call(name, input),
+            Self::Client(c) => c.check_call(name, input),
+        }
+    }
+}
 
 /// Try only exact, reviewed operations. Different families often have
 /// identical declarations. Distinct successful rewrites are ambiguous.
 fn unique_rule(name: &str, wire: &str, schema: &Value) -> Result<Binding, &'static str> {
-    let props = schema["properties"].as_object().ok_or("schema")?;
+    let empty = serde_json::Map::new();
+    let props = match schema.get("properties") {
+        None if schema["type"] == "object" => &empty,
+        Some(Value::Object(map)) => map,
+        _ => return Err("schema"),
+    };
     if let Some(rule) = rules::read_with_native_path(name, schema)
         .or_else(|| rules::identity(name))
         .or_else(|| rules::direct_alias(name, props))
@@ -197,6 +236,36 @@ impl VerifiedCatalog {
         names: Option<&BTreeMap<String, String>>,
         on_failure: impl FnOnce(Inspection),
     ) -> Result<Self, &'static str> {
+        Self::inspect(request, declared, names, None, on_failure)
+    }
+
+    /// Permit direct client functions as their own Kiro tool specifications.
+    /// A failed or ambiguous built-in mapping cannot fall through to this path.
+    pub fn verify_with_client_functions(
+        request: &Value,
+        declared: usize,
+        names: Option<&BTreeMap<String, String>>,
+        lower: fn(Value) -> Value,
+        on_failure: impl FnOnce(Inspection),
+    ) -> Result<Self, &'static str> {
+        Self::inspect(request, declared, names, Some(lower), on_failure)
+    }
+
+    /// Number of declarations kept as client-owned functions.
+    pub fn custom_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|d| matches!(d, Declaration::Client(_)))
+            .count()
+    }
+
+    fn inspect(
+        request: &Value,
+        declared: usize,
+        names: Option<&BTreeMap<String, String>>,
+        lower: Option<fn(Value) -> Value>,
+        on_failure: impl FnOnce(Inspection),
+    ) -> Result<Self, &'static str> {
         let tools = request["tools"].as_array().ok_or("declarations")?;
         if declared == 0 || declared > 1024 || tools.len() != declared {
             return Err("declarations");
@@ -208,7 +277,10 @@ impl VerifiedCatalog {
         {
             return Err("pinned");
         }
-        let mut verified = Vec::<Binding>::new();
+        let mut verified = Vec::<Declaration>::new();
+        // The transport adapter can change the shape of a declaration.
+        // Enforce the aggregate budget again before compiling validators.
+        let mut schema_budget = 2 * 1024 * 1024;
         let mut inspection = Inspection::default();
         let mut failure = None;
         for (index, tool) in tools.iter().enumerate() {
@@ -224,16 +296,29 @@ impl VerifiedCatalog {
             });
             inspection.checked += 1;
             let schema = &tool["input_schema"];
+            let direct = tool.get("format").is_none() && tool.get("type").is_none_or(|value| {
+                matches!(value.as_str(), Some("function" | "custom" | "client"))
+            });
             let binding = match (name, wire) {
-                (Some(name), Some(wire)) => unique_rule(name, wire, schema),
+                (Some(name), Some(wire)) if direct => {
+                    match (unique_rule(name, wire, schema), lower) {
+                        (Err("no_equivalent"), Some(lower)) => {
+                            ClientFunction::new(name, wire, schema, lower, &mut schema_budget)
+                                .map(Declaration::Client)
+                        },
+                        (result, _) => result.map(Declaration::Native),
+                    }
+                },
                 _ => Err("declarations"),
             };
             let (reason, kind) = match binding {
                 Ok(binding)
                     if verified.iter().any(|other| {
-                        other.target == binding.target
-                            || other.source.eq_ignore_ascii_case(binding.source)
-                            || other.wire.eq_ignore_ascii_case(&binding.wire)
+                        other.target().eq_ignore_ascii_case(binding.target())
+                            || other.source().eq_ignore_ascii_case(binding.source())
+                            || other.wire().eq_ignore_ascii_case(binding.wire())
+                            || other.wire().eq_ignore_ascii_case(binding.target())
+                            || other.target().eq_ignore_ascii_case(binding.wire())
                     }) =>
                 {
                     ("collision", "target_collision")
@@ -272,7 +357,8 @@ impl VerifiedCatalog {
                     .map_or(name, String::as_str);
                 for binding in &verified {
                     if !binding.check_call(name, &call["input"])?
-                        && original.eq_ignore_ascii_case(binding.target)
+                        && (original.eq_ignore_ascii_case(binding.target())
+                            || original.eq_ignore_ascii_case(binding.source()))
                     {
                         return Err("history");
                     }
@@ -304,21 +390,32 @@ impl VerifiedCatalog {
         for (index, (proof, tool)) in self.0.iter().zip(&conversation.tools).enumerate() {
             let spec = &tool.tool_specification;
             let qualified = aliases.get(&spec.name).unwrap_or(&spec.name);
-            if qualified != &proof.qualified
+            if qualified != proof.wire()
                 || conversation.tools.iter().enumerate().any(|(other, extra)| {
                     let name = &extra.tool_specification.name;
                     index != other
-                        && (name.eq_ignore_ascii_case(proof.target)
+                        && (name.eq_ignore_ascii_case(proof.target())
                             || name.eq_ignore_ascii_case(&spec.name))
                 })
             {
                 return Err("declarations");
             }
-            let mut binding = proof.rebind(&spec.input_schema.json)?;
-            binding.wire.clone_from(&spec.name);
-            binding.history = compatible_history(conversation, &binding).ok_or("history")?;
-            plan.names.insert(binding.target.to_owned());
-            plan.bindings.push(binding);
+            match proof {
+                Declaration::Native(proof) => {
+                    let mut binding = proof.rebind(&spec.input_schema.json)?;
+                    binding.wire.clone_from(&spec.name);
+                    binding.history = compatible_history(conversation, &binding).ok_or("history")?;
+                    plan.names.insert(binding.target.to_owned());
+                    plan.bindings.push(binding);
+                }
+                Declaration::Client(client) => {
+                    let mut tool = client.clone();
+                    tool.wire.clone_from(&spec.name);
+                    tool.check_again(conversation)?;
+                    plan.names.insert(spec.name.clone());
+                    plan.client.push(tool);
+                }
+            }
         }
         if let Some(name) = structured {
             plan.names.insert(name.to_owned());

@@ -18,7 +18,7 @@ use super::{
 use crate::usage_catalog::credits::{CreditRollup, CreditSegment};
 
 mod closed;
-pub(super) use closed::ClosedDays;
+pub(super) use closed::{generation as archive_generation, ClosedDays};
 
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;

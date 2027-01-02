@@ -245,3 +245,33 @@ test("blocked catalogs report safe coverage and independent declaration issues",
     ]}}});
   assert.equal(mapped.native.bindings[0].source,"readFile");
 });
+
+test("full custom contracts admit unknown callers without inferring identity or exposing tool arguments", () => {
+  const policy = { source:"instructions", blocked:false, kiro_mapping:"custom", kiro_custom:18 };
+  const plan = { version:1, declared:20, mapped:2, restored:1, custom:18, custom_restored:3,
+    bindings:[{source:"readFile",target:"read_file",arguments:[]},{source:"writeFile",target:"fs_write",arguments:[]}],
+    private_name:"not-displayable" };
+  const harness = {id:"unknown",signature,tool_count:20,unknown_policy:policy,kiro_tools:plan,base_blocks:1,
+    bytes_before:711, bytes_after:118, rewrite:{version:2,path:"/instructions",model:"requested",before:711,after:118}};
+  const info = readHarness({harness});
+  assert.equal(info.id,"unknown");
+  assert.equal(info.compatible,true);
+  assert.equal(info.mark,"");
+  assert.equal(info.decision.label,"自定义工具放行");
+  assert.equal(info.rewrite.model,"requested");
+  assert.equal(info.native.custom,18);
+  assert.equal(info.native.restored,4);
+  assert.equal(info.native.customRestored,3);
+  assert.equal(pageToolMappings([{info,eventId:"event"}]).groups[0].custom,18);
+  assert.doesNotMatch(JSON.stringify(info), /not-displayable/);
+  for (const edit of [{blocked:true},{kiro_custom:0},{kiro_custom:21},{kiro_custom:1},{kiro_custom:"18"},
+    {source:"user"},{kiro_mapping:"complete"},{availability_probe:true}]) {
+    const invalid=readHarness({harness:{...harness,unknown_policy:{...policy,...edit}}});
+    assert.equal(invalid.compatible,false);
+    assert.equal(invalid.native,undefined);
+    assert.equal(invalid.rewrite,undefined);
+  }
+  for(const edit of [{custom:19},{declared:19},{custom_restored:-1},{custom:"18"},{mapped:-1}]) {
+    assert.equal(readHarness({harness:{...harness,kiro_tools:{...plan,...edit}}}).native,undefined);
+  }
+});

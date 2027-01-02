@@ -18,42 +18,62 @@ pub(super) struct ToolCheck<'a> {
 }
 
 impl ToolCheck<'_> {
-    fn inspect(&mut self, value: &serde_json::Value, report: &mut Normalization) {
+    fn inspect(&mut self, value: &mut serde_json::Value, report: &mut Normalization) {
         let h = &mut report.harness;
         let Some(policy) = &mut h.unknown_policy else { return };
         if h.id != "unknown" || policy.availability_probe || policy.source.is_none() {
             return;
         }
         let result = if h.direct_functions && h.signature.is_some() {
-            VerifiedCatalog::verify_with_inspection(value, h.tool_count, self.names, |checks| {
-                policy.note_checks(
-                    checks.checked,
-                    checks.compatible,
-                    checks
-                        .issues
-                        .into_iter()
-                        .map(|issue| (issue.position, issue.category, issue.reason, issue.shape)),
-                    |index| {
-                        let tool = value.get("tools")?.get(index)?;
-                        let wire = tool.get("name")?.as_str()?;
-                        let name = match self.names {
-                            Some(names) => names.get(wire)?.as_str(),
-                            None => wire,
-                        };
-                        Some((name, tool.get("input_schema")?))
-                    },
-                );
-            })
+            VerifiedCatalog::verify_with_client_functions(
+                value,
+                h.tool_count,
+                self.names,
+                llm_access_kiro::anthropic::converter::normalize_tool_input_schema,
+                |checks| {
+                    policy.note_checks(
+                        checks.checked,
+                        checks.compatible,
+                        checks
+                            .issues
+                            .into_iter()
+                            .map(|issue| (issue.position, issue.category, issue.reason, issue.shape)),
+                        |index| {
+                            let tool = value.get("tools")?.get(index)?;
+                            let wire = tool.get("name")?.as_str()?;
+                            let name = match self.names {
+                                Some(names) => names.get(wire)?.as_str(),
+                                None => wire,
+                            };
+                            Some((name, tool.get("input_schema")?))
+                        },
+                    );
+                },
+            )
         } else {
             Err("declarations")
         };
-        policy.kiro_mapping = Some(match result {
-            Ok(verified) => {
-                self.verified = Some(verified);
-                "complete"
-            },
-            Err(reason) => reason,
+        let result = result.and_then(|verified| {
+            let custom = verified.custom_count();
+            if custom > 0 {
+                h.apply_verified_client_template(value, self.names.is_some())?;
+            }
+            Ok((verified, custom))
         });
+        if let Some(policy) = &mut h.unknown_policy {
+            policy.kiro_mapping = Some(match result {
+                Ok((verified, count)) => {
+                    self.verified = Some(verified);
+                    policy.kiro_custom = count;
+                    if count > 0 {
+                        "custom"
+                    } else {
+                        "complete"
+                    }
+                },
+                Err(reason) => reason,
+            });
+        }
     }
 }
 
@@ -123,10 +143,12 @@ pub(super) async fn prepare(
             .map(client_instructions::normalize)
             .unwrap_or_default()
     });
-    if let (Some(check), Some(value)) = (tools, value.as_ref()) {
+    let before_rewrite = normalization.harness.base_blocks;
+    if let (Some(check), Some(value)) = (tools, value.as_mut()) {
         check.inspect(value, &mut normalization);
     }
-    let instructions_changed = !already_normalized && normalization.changed();
+    let instructions_changed = (!already_normalized && normalization.changed())
+        || normalization.harness.base_blocks != before_rewrite;
     let pruning = image_pruning_limit.and_then(|budget| {
         let value = value.as_mut()?;
         let before_bytes = if instructions_changed {

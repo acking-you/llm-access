@@ -120,9 +120,7 @@ fn normalize_with_origin(request: &mut Value, internal: bool) -> Normalization {
             && envelope.is_none()
             && analysis.report.reason == "no_match"
             && availability_probe(inner);
-        analysis
-            .report
-            .observe_unknown(source, inner.get("model").and_then(Value::as_str), probe);
+        analysis.observe_unknown(source, inner.get("model").and_then(Value::as_str), probe);
     }
     Normalization {
         stripped_client_billing_metadata_lines: removed,

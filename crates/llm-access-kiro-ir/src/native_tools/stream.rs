@@ -74,7 +74,7 @@ impl ToolStream {
         self.bridge
             .0
             .as_ref()
-            .is_some_and(|plan| !plan.bindings.is_empty())
+            .is_some_and(|plan| !plan.bindings.is_empty() || !plan.client.is_empty())
     }
 
     /// Number of waiting calls, including calls held behind an earlier one.
@@ -173,6 +173,7 @@ impl ToolStream {
                     .bindings
                     .iter()
                     .any(|binding| binding.target == event.name)
+                && !plan.client.iter().any(|tool| tool.wire == event.name)
             {
                 if !event.stop {
                     self.passthrough = Some((id.clone(), event.name.clone()));
@@ -207,6 +208,7 @@ impl ToolStream {
         let plan = self.bridge.0.as_ref().ok_or("invalid_sequence")?;
         let mut ready = Vec::new();
         let mut restored = Vec::new();
+        let mut custom = 0;
         while self.pending.front().is_some_and(|c| c.stop) {
             let mut next = self.pending.pop_front().ok_or("invalid_sequence")?;
             self.bytes = self.bytes.saturating_sub(next.input.len());
@@ -216,8 +218,17 @@ impl ToolStream {
                 next.input = serde_json::to_string(&obj).map_err(|_| "argument_json")?;
                 next.name.clone_from(&binding.wire);
                 restored.push(binding);
+            } else if let Some(tool) = plan.client.iter().find(|client| client.wire == next.name) {
+                let args = Value::Object(object(&next.input)?);
+                if !tool.accepts(&args) {
+                    return Err("argument_shape");
+                }
+                custom += 1;
             }
             ready.push(next);
+        }
+        if custom > 0 {
+            plan.client_restored.fetch_add(custom, Ordering::Relaxed);
         }
         if !restored.is_empty() {
             plan.restored.fetch_add(restored.len(), Ordering::Relaxed);

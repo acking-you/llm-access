@@ -28,7 +28,7 @@ import {
   RefreshButton,
   StatStrip,
 } from "../components";
-import { gatewayApi, inventoryProviders, isInventoryProvider, type InventoryProvider } from "../gateway-api";
+import { gatewayApi, inventoryProviders, isInventoryProvider, type ArchiveScan, type InventoryProvider } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
@@ -56,6 +56,7 @@ import {
 
 interface UsageFilters extends HarnessScope {
   reviewRoutes: boolean;
+  reviewHistory: boolean;
   provider: "" | InventoryProvider;
   keyId: string;
   model: string;
@@ -179,6 +180,7 @@ const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
 const DEFAULT_FILTERS: UsageFilters = {
   reviewRoutes: false,
+  reviewHistory: false,
   harness: "",
   signature: "",
   provider: "",
@@ -208,6 +210,14 @@ function usageFilterCount(filters: UsageFilters): number {
     filters.statusCode,
     filters.source !== "hot" ? filters.source : "",
   ].filter(Boolean).length;
+}
+
+function reviewDay(filters: UsageFilters): boolean {
+  return filters.reviewRoutes && filters.source !== "hot" && !filters.start && !filters.end && !filters.reviewHistory;
+}
+
+function startTime(filters: UsageFilters) {
+  return reviewDay(filters) ? Date.now() - 86_400_000 : timestamp(filters.start);
 }
 
 function timestamp(value: string): number | undefined {
@@ -278,6 +288,7 @@ function presetRange(preset: DatePreset): { start: string; end: string } {
 }
 
 function DateTimeRangeFilter(props: {
+  recent?: boolean;
   start: string;
   end: string;
   onChange: (range: { start: string; end: string }) => void;
@@ -369,7 +380,7 @@ function DateTimeRangeFilter(props: {
   };
   const label = props.start || props.end
     ? `${compactDateTimeLabel(props.start)} ~ ${compactDateTimeLabel(props.end)}`
-    : "日期范围";
+    : props.recent ? "近 24 小时" : "日期范围";
 
   return (
     <div className="console-date-range" ref={rootRef}>
@@ -1864,8 +1875,8 @@ function useUsageSuggestions(draft: UsageFilters, busy: boolean) {
   const scope = useMemo(() => ({
     provider: draft.provider, source: draft.source,
     harness: draft.harness, harness_signature: draft.signature,
-    start_ms: timestamp(draft.start), end_ms: timestamp(draft.end),
-  }), [draft.provider, draft.source, draft.harness, draft.signature, draft.start, draft.end]);
+    start_ms: startTime(draft), end_ms: timestamp(draft.end),
+  }), [draft.provider, draft.source, draft.harness, draft.signature, draft.start, draft.end, draft.reviewRoutes, draft.reviewHistory]);
   const [focused, setFocused] = useState(false);
   const [cache, setCache] = useState<{ scope: typeof scope; options: JsonObject }>();
   const options = cache?.scope === scope ? cache.options : undefined;
@@ -1895,6 +1906,7 @@ function initialUsageFilters(): UsageFilters {
     ...DEFAULT_FILTERS,
     ...harnessScope(params.get("harness"), params.get("harness_signature")),
     reviewRoutes: params.get("review_routes") === "true",
+    reviewHistory: params.get("review_window") === "all",
     provider: isInventoryProvider(provider) ? provider : "",
     keyId: params.get("key") ?? "",
     model: params.get("model") ?? "",
@@ -1928,23 +1940,27 @@ export function UsagePage() {
   const detailPanel = useRef<HTMLElement>(null);
   const keyCache = useRef<Record<string, JsonObject[]>>({});
 
-  const fetchUsage = useCallback((signal: AbortSignal) => gatewayApi.usage({
-    provider: applied.provider,
-    harness: applied.harness,
-    harness_signature: applied.signature,
-    review_routes: applied.reviewRoutes,
-    limit: PAGE_SIZE,
-    offset,
-    key_id: applied.keyId,
-    model: applied.model,
-    account_name: applied.account,
-    endpoint: applied.endpoint,
-    status_code: applied.statusCode || undefined,
-    status_kind: applied.statusKind,
-    source: applied.source,
-    start_ms: timestamp(applied.start),
-    end_ms: timestamp(applied.end),
-  }, signal), [applied, offset]);
+  const [scan, setScan] = useState<ArchiveScan | null>(null);
+  const fetchUsage = useCallback((signal: AbortSignal) => {
+    setScan(null);
+    return gatewayApi.usage({
+      provider: applied.provider,
+      harness: applied.harness,
+      harness_signature: applied.signature,
+      review_routes: applied.reviewRoutes,
+      limit: PAGE_SIZE,
+      offset,
+      key_id: applied.keyId,
+      model: applied.model,
+      account_name: applied.account,
+      endpoint: applied.endpoint,
+      status_code: applied.statusCode || undefined,
+      status_kind: applied.statusKind,
+      source: applied.source,
+      start_ms: startTime(applied),
+      end_ms: timestamp(applied.end),
+    }, signal, setScan);
+  }, [applied, offset]);
   const { load, loading, error, setError } = useConsoleLoad(fetchUsage, setSnapshot);
   const { filterOptions, suggestionProps } = useUsageSuggestions(draft, loading || detailLoading);
 
@@ -1952,7 +1968,10 @@ export function UsagePage() {
     const params = new URLSearchParams();
     if (applied.provider) params.set("provider", applied.provider);
     if (applied.harness) params.set("harness", applied.harness);
-    if (applied.reviewRoutes) params.set("review_routes", "true");
+    if (applied.reviewRoutes) {
+      params.set("review_routes", "true");
+      if (applied.reviewHistory) params.set("review_window", "all");
+    }
     if (applied.signature) params.set("harness_signature", applied.signature);
     if (applied.keyId) params.set("key", applied.keyId);
     if (applied.model) params.set("model", applied.model);
@@ -2091,7 +2110,7 @@ export function UsagePage() {
     setDetail(null);
     setDetailLoading(false);
   };
-  const selectScope = (scope: HarnessScope | Pick<UsageFilters, "reviewRoutes">) => {
+  const selectScope = (scope: Partial<UsageFilters>) => {
     closeDetail();
     setError(null);
     setOffset(0);
@@ -2137,7 +2156,7 @@ export function UsagePage() {
         actions={<>
           <button type="button" aria-pressed={applied.reviewRoutes} className={applied.reviewRoutes ? "primary" : "ghost"}
             title="仅看内容审核拒绝及其后续转发，保留其他已应用的筛选条件"
-            disabled={loading} onClick={() => selectScope({ reviewRoutes: !applied.reviewRoutes })}>
+            disabled={loading} onClick={() => selectScope({ reviewRoutes: !applied.reviewRoutes, reviewHistory: false })}>
             <ShieldAlert size={15} aria-hidden />审核分流
           </button>
           <RefreshButton loading={loading} onClick={() => void load()} />
@@ -2153,7 +2172,16 @@ export function UsagePage() {
         <p className="console-muted">直接定位对应详情，跨 Provider 和在线 / 归档记录，不受下方筛选条件限制。详情中的定位链接可复制分享。</p>
       </section>
 
-      {applied.reviewRoutes && !error && <ReviewRouteSummary snapshot={snapshot} loading={loading} />}
+      {applied.reviewRoutes && applied.source !== "hot" && <div className="usage-review-range" role="group" aria-label="审核分流时间范围">
+        <span>{sourceLabel}{applied.start || applied.end ? " · 自定义时间" : ""}</span>
+        <button type="button" aria-pressed={reviewDay(applied)} onClick={() => selectScope({ start: "", end: "", reviewHistory: false })}>近 24 小时</button>
+        <button type="button" aria-pressed={!applied.start && !applied.end && applied.reviewHistory} onClick={() => selectScope({ start: "", end: "", reviewHistory: true })}>全部保留期</button>
+      </div>}
+      {loading && scan ? <div className="usage-archive-scan" role="status">
+        <span>正在汇总归档 · 已读取 {scan.completed} / {scan.segments} 个分片</span>
+        <progress aria-label="归档读取进度" value={scan.completed} max={scan.segments} />
+        <button type="button" className="ghost" onClick={() => selectScope({ source: "hot", reviewHistory: false })}>切换为在线数据</button>
+      </div> : applied.reviewRoutes && !error && <ReviewRouteSummary snapshot={snapshot} loading={loading} />}
       <StatStrip loading={loading} items={[
         { label: "匹配请求", value: compactNumber(total), hint: `本页 ${events.length} 条`, tone: "info" },
         { label: "Input uncached", value: compactNumber(pathValue(snapshot, "totals.input_uncached_tokens")), hint: "未缓存输入" },
@@ -2190,7 +2218,7 @@ export function UsagePage() {
       <section className="console-usage-filter-shell" aria-label="筛选 Usage 日志">
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
-            <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
+            <DateTimeRangeFilter recent={reviewDay(draft)} start={draft.start} end={draft.end} onChange={(range) => updateDraft({ ...range, reviewHistory: !range.start && !range.end && draft.reviewRoutes })} />
             <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="kiro">Kiro</option><option value="cursor">Cursor / Grok Build</option><option value="opencode">OpenCode</option></select></div>
             <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(inventoryProviders); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" {...suggestionProps} value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>

@@ -103,3 +103,39 @@
 @container (max-width: 285px) {
   .review-route-parts { grid-template-columns: minmax(0, 1fr); }
 }
+
+.usage-review-range, .usage-archive-scan {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+.usage-review-range span { margin-inline-end: auto; }
+.usage-review-range button {
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background-color: var(--card);
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.usage-review-range button[aria-pressed="true"] {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+  background: color-mix(in srgb, var(--primary) 8%, var(--card));
+}
+.usage-archive-scan {
+  padding: 12px;
+  background-color: var(--card);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.usage-archive-scan progress {
+  min-width: 0;
+  height: 8px;
+  flex: 1 1 160px;
+  accent-color: var(--primary);
+}

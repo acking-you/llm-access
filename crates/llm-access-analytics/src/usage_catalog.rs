@@ -10,6 +10,7 @@ use native_tls::TlsConnector;
 use postgres::{types::ToSql, Client};
 use postgres_native_tls::MakeTlsConnector;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     request_cache::{RequestCache, RequestCacheConfig},
@@ -80,6 +81,10 @@ impl UsageCatalogFieldName {
 pub(crate) struct UsageCatalogSegmentMatch {
     /// Archived segment metadata.
     pub segment: UsageCatalogSegment,
+    /// Committed version of the sealed segment. File-only catalogs use
+    /// physical generation checks. Revalidate older cache entries in SQL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<[u8; 32]>,
     /// Matching catalog totals for the whole segment when the query shape is
     /// exactly supported by catalog rollups.
     pub matching_totals: Option<UsageCatalogSegmentTotals>,
@@ -223,6 +228,14 @@ struct CachedUsageCatalogRollupsLookup {
 struct CachedUsageCatalogSegmentMatchesLookup {
     generation: i64,
     segments: Vec<UsageCatalogSegmentMatch>,
+}
+
+impl CachedUsageCatalogSegmentMatchesLookup {
+    fn valid_for(&self, generation: i64) -> bool {
+        // Read pre-upgrade entries once from SQL. Otherwise a cold scan
+        // would repeatedly stat every remote file until Valkey expiry.
+        self.generation == generation && self.segments.iter().all(|s| s.publication.is_some())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -500,7 +513,7 @@ impl PostgresUsageCatalog {
         if let Some(cache) = self.request_cache.as_ref() {
             let cache_key = cache.usage_catalog_filtered_segments_key(&query_fingerprint);
             match cache.get_json_blocking::<CachedUsageCatalogSegmentMatchesLookup>(&cache_key) {
-                Ok(Some(lookup)) if lookup.generation == generation => return Ok(lookup.segments),
+                Ok(Some(lookup)) if lookup.valid_for(generation) => return Ok(lookup.segments),
                 Ok(Some(_)) | Ok(None) => {},
                 Err(err) => tracing::warn!(
                     key = %cache_key,
@@ -893,7 +906,8 @@ fn filtered_archived_segments_sql_for_scope_only() -> String {
                 ELSE {billable_tokens}
             END AS billable_tokens,
             COALESCE(SUM((r.credit_total)::numeric), 0)::text AS credit_total,
-            COALESCE(SUM(r.credit_missing_events), 0)::BIGINT AS credit_missing_events
+            COALESCE(SUM(r.credit_missing_events), 0)::BIGINT AS credit_missing_events,
+            s.segment_id, s.size_bytes, s.sealed_at_ms, s.xmin::text AS publication_tx
          FROM llm_usage_segments s
          LEFT JOIN llm_usage_segment_key_rollups r
            ON r.segment_id = s.segment_id
@@ -905,7 +919,7 @@ fn filtered_archived_segments_sql_for_scope_only() -> String {
          GROUP BY
             s.segment_id, s.archive_path, s.start_ms, s.end_ms, s.row_count,
             s.input_uncached_tokens, s.input_cached_tokens, s.output_tokens,
-            s.billable_tokens
+            s.billable_tokens, s.size_bytes, s.sealed_at_ms, s.xmin::text
          HAVING ($3::TEXT IS NULL AND $4::TEXT IS NULL) OR {matching_row_count} > 0
          ORDER BY COALESCE(s.end_ms, 0) DESC, s.segment_id DESC",
         scoped_time_overlap = scoped_time_overlap_sql("r"),
@@ -931,7 +945,8 @@ fn filtered_archived_segments_sql_for_single_field() -> String {
             {output_tokens} AS output_tokens,
             {billable_tokens} AS billable_tokens,
             '0' AS credit_total,
-            {matching_row_count} AS credit_missing_events
+            {matching_row_count} AS credit_missing_events,
+            s.segment_id, s.size_bytes, s.sealed_at_ms, s.xmin::text AS publication_tx
          FROM llm_usage_segments s
          JOIN llm_usage_segment_field_rollups f
            ON f.segment_id = s.segment_id
@@ -941,7 +956,8 @@ fn filtered_archived_segments_sql_for_single_field() -> String {
            AND {field_time_overlap}
            AND f.field_name = $5
            AND f.field_value = $6
-         GROUP BY s.segment_id, s.archive_path, s.start_ms, s.end_ms, s.row_count
+         GROUP BY s.segment_id, s.archive_path, s.start_ms, s.end_ms, s.row_count,
+            s.size_bytes, s.sealed_at_ms, s.xmin::text
          HAVING {matching_row_count} > 0
          ORDER BY COALESCE(s.end_ms, 0) DESC, s.segment_id DESC",
         segment_time_overlap = segment_time_overlap_sql("s"),
@@ -987,7 +1003,8 @@ fn filtered_archived_segments_sql_for_multi_field(filter_count: usize) -> String
             NULL::BIGINT AS output_tokens,
             NULL::BIGINT AS billable_tokens,
             NULL::TEXT AS credit_total,
-            NULL::BIGINT AS credit_missing_events
+            NULL::BIGINT AS credit_missing_events,
+            s.segment_id, s.size_bytes, s.sealed_at_ms, s.xmin::text AS publication_tx
          FROM llm_usage_segments s
          WHERE s.state = 'archived'
            AND {segment_time_overlap}
@@ -1304,13 +1321,25 @@ fn decode_segment_match_row(row: postgres::Row) -> anyhow::Result<UsageCatalogSe
         }),
         None => None,
     };
+    let segment = UsageCatalogSegment {
+        archive_path: PathBuf::from(row.try_get::<_, String>(0)?),
+        start_ms: row.try_get(1)?,
+        end_ms: row.try_get(2)?,
+        row_count: i64_to_usize(row.try_get(3)?)?,
+    };
+    // The catalog publishes immutable files and rollups in one transaction.
+    // A re-publication changes xmin even if the same id, size and timestamp
+    // survive a repair. Use it only for equality within this worker.
+    let version = serde_json::to_vec(&(
+        &segment,
+        row.try_get::<_, &str>(11)?,
+        row.try_get::<_, i64>(12)?,
+        row.try_get::<_, i64>(13)?,
+        row.try_get::<_, &str>(14)?,
+    ))?;
     Ok(UsageCatalogSegmentMatch {
-        segment: UsageCatalogSegment {
-            archive_path: PathBuf::from(row.get::<_, String>(0)),
-            start_ms: row.get(1),
-            end_ms: row.get(2),
-            row_count: i64_to_usize(row.get(3))?,
-        },
+        segment,
+        publication: Some(Sha256::digest(version).into()),
         matching_totals,
     })
 }
@@ -1366,6 +1395,80 @@ fn parse_sequence_from_segment_id(segment_id: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archive_publication_changes_on_republish_across_every_filter_shape() -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+            eprintln!("skipping archive versions without isolated TEST_POSTGRES_URL");
+            return Ok(());
+        };
+        let mut db = postgres::Client::connect(&url, postgres::NoTls)?;
+        // No public tables, real catalogs or archived files are involved.
+        db.batch_execute(
+            "SET search_path=pg_temp;
+             CREATE TEMP TABLE llm_usage_segments (
+                segment_id text PRIMARY KEY, archive_path text, state text, start_ms bigint,
+                end_ms bigint, row_count bigint, input_uncached_tokens bigint,
+                input_cached_tokens bigint, output_tokens bigint, billable_tokens bigint,
+                size_bytes bigint, sealed_at_ms bigint);
+             CREATE TEMP TABLE llm_usage_segment_key_rollups (
+                segment_id text, key_id text, provider_type text, row_count bigint,
+                input_uncached_tokens bigint, input_cached_tokens bigint, output_tokens bigint,
+                billable_tokens bigint, credit_total text, credit_missing_events bigint,
+                first_used_at_ms bigint, last_used_at_ms bigint);
+             CREATE TEMP TABLE llm_usage_segment_field_rollups (
+                LIKE llm_usage_segment_key_rollups, field_name text, field_value text);
+             INSERT INTO llm_usage_segments VALUES ('s', 'path', 'archived', 1, 2, 1, 2, 3, 4, 9, \
+             10, 12);
+             INSERT INTO llm_usage_segment_field_rollups VALUES
+                ('s', '', '', 1, 2, 3, 4, 9, '0', 0, 1, 2, 'model', 'm'),
+                ('s', '', '', 1, 2, 3, 4, 9, '0', 0, 1, 2, 'endpoint', 'e');",
+        )?;
+        let read = |db: &mut postgres::Client, count: usize| -> anyhow::Result<_> {
+            let sql = match count {
+                0 => super::filtered_archived_segments_sql_for_scope_only(),
+                1 => super::filtered_archived_segments_sql_for_single_field(),
+                _ => super::filtered_archived_segments_sql_for_multi_field(count),
+            };
+            let params: &[&(dyn postgres::types::ToSql + Sync)] = &[
+                &None::<i64>,
+                &None::<i64>,
+                &None::<&str>,
+                &None::<&str>,
+                &"model",
+                &"m",
+                &"endpoint",
+                &"e",
+            ];
+            let row = db.query_one(&sql, &params[..4 + 2 * count])?;
+            super::decode_segment_match_row(row)
+        };
+        let original = read(&mut db, 0)?;
+        assert!(original.publication.is_some());
+        let mut old = serde_json::to_value(&original)?;
+        old.as_object_mut().expect("object").remove("publication");
+        let legacy: super::UsageCatalogSegmentMatch = serde_json::from_value(old)?;
+        assert!(legacy.publication.is_none());
+        let mut cached = super::CachedUsageCatalogSegmentMatchesLookup {
+            generation: 7,
+            segments: vec![original.clone()],
+        };
+        assert!(cached.valid_for(7));
+        assert!(!cached.valid_for(8));
+        cached.segments.push(legacy);
+        assert!(!cached.valid_for(7));
+        for count in 1..=2 {
+            assert_eq!(read(&mut db, count)?.publication, original.publication);
+        }
+        db.execute("UPDATE llm_usage_segments SET state = 'archived' WHERE segment_id = 's'", &[])?;
+        let replaced = read(&mut db, 0)?;
+        assert_eq!(replaced.segment, original.segment);
+        assert_ne!(replaced.publication, original.publication);
+        for count in 1..=2 {
+            assert_eq!(read(&mut db, count)?.publication, replaced.publication);
+        }
+        Ok(())
+    }
+
     #[test]
     fn postgres_usage_catalog_sum_queries_cast_back_to_bigint() {
         let rollups_sql = super::archived_key_usage_rollups_sql();

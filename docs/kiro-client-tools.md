@@ -61,8 +61,24 @@ in the unknown-source list.
 The check runs on the existing parsed request. It verifies direct client
 declarations on the original protocol, the adapter's own names, top-level
 types, required operands, unique targets and existing calls. Explicit
-selection, hosted tools, opaque custom interfaces, namespaces, missing
-equivalents and contract conflicts cannot establish a complete mapping.
+selection, hosted tools, opaque custom formats, namespaced declarations
+and contract conflicts cannot establish a complete mapping.
+
+A direct function with no matching built-in operation can use a client-owned
+Kiro tool specification. Validate its object schema offline, reject references
+and reserved names, and require a unique source, adapter and wire name. Limit
+each such schema to 64 KiB and their combined size to 2 MiB. The model may
+return only declared arguments satisfying the original schema. An invalid
+built-in mapping cannot fall through to custom handling. The gateway
+validates completed call arguments before delivery and exposes no executor.
+
+For an eligible catalog that uses custom functions the gateway applies the
+neutral requested-model template to the first system block. Check the
+original boundary before editing joined Responses instructions. Keep
+protected project appendices, later system blocks, developer content and
+skills. Decline the exception when that boundary cannot be verified.
+Fully native directories retain their existing instruction behavior.
+
 The compiler verifies the contract again after normalization before changing
 any declaration. A changed contract stops the run. No new execution
 permission, tool or fallback route is added. As before, availability probes

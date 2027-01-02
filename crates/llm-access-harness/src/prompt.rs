@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::detect::DetectedHarness;
 
 /// The source slot in the client's original JSON, before protocol conversion.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemSlot {
     /// Messages-style top-level system.
     System,
@@ -22,7 +22,7 @@ pub enum SystemSlot {
 }
 
 impl SystemSlot {
-    fn pointer(self, part: Option<usize>) -> String {
+    pub(super) fn pointer(self, part: Option<usize>) -> String {
         let mut value = match self {
             Self::System => "/system".to_owned(),
             Self::Instructions => "/instructions".to_owned(),
@@ -211,7 +211,7 @@ pub(super) struct Edit {
 // The caller only retains the small receipt, never another body copy.
 pub(super) fn apply(
     text: &mut String,
-    harness: DetectedHarness,
+    harness: Option<DetectedHarness>,
     model: Option<&str>,
     slot: SystemSlot,
     part: Option<usize>,
@@ -247,7 +247,7 @@ pub(super) fn apply(
     let catalog = &eligible[skills_at..];
     let mut skills = false;
     if !catalog.is_empty() {
-        if let Some(short) = compact(harness, catalog) {
+        if let Some(short) = harness.and_then(|family| compact(family, catalog)) {
             text.replace_range(start + skills_at..start + eligible.len(), &short);
             skills = true;
         }

@@ -18,6 +18,7 @@ mod normalize;
 mod replay;
 mod schema;
 mod schema_sanitizer;
+pub use schema::normalize_tool_input_schema;
 mod session;
 mod system;
 mod thinking;

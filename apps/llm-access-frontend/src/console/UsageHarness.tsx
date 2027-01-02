@@ -13,7 +13,7 @@ function HarnessMark({ info }: { info: HarnessInfo }) {
 }
 
 export function HarnessBadge({ info }: { info: HarnessInfo }) {
-  const suffix = info.compatible ? " · 工具映射放行" : info.saved ? ` · 已精简 ${formatBytes(info.saved)}` : "";
+  const suffix = info.compatible ? ` · ${info.decision?.label}` : info.saved ? ` · 已精简 ${formatBytes(info.saved)}` : "";
   return (
     <span className="usage-harness-badge" data-harness={info.id} title={`${info.reason}${suffix}`}>
       <HarnessMark info={info} />
@@ -30,6 +30,7 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
       <div className="harness-tools-title">
         <strong>Kiro 工具映射</strong>
         <span>已映射 <b>{plan.mapped} / {plan.total}</b></span>
+        {plan.custom && <span>自定义 <b>{plan.custom}</b> 个</span>}
         <span>已还原 <b>{plan.restored}</b> 次调用</span>
       </div>
       {plan.failure && <div className="harness-tools-error">未交付异常调用 · {plan.failure}</div>}
@@ -46,7 +47,10 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
           </div>
         </li>)}
       </ul>}
-      {plan.total > plan.mapped && <div className="harness-tools-retained">
+      {plan.custom && <div className="harness-tools-retained">
+        自定义调用已校验 {plan.customRestored} 次，执行交由客户端确认。此处仅记录数量。
+      </div>}
+      {!plan.custom && plan.total > plan.mapped && <div className="harness-tools-retained">
         保留原样 {plan.total - plan.mapped} 个{plan.skipped.length > 0 && " · " + plan.skipped.join(" · ")}
       </div>}
       {plan.mapped > 0 && <div>左侧为客户端声明，右侧为 Kiro 请求名。回包反向还原，执行仍需客户端授权。</div>}
@@ -65,7 +69,9 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
       <header><span>客户端</span><HarnessBadge info={info} />
         {info.tools > 0 && <span><Wrench size={13} aria-hidden />{info.tools} 个工具</span>}
       </header>
-      <p>{info.reason}{info.id === "unknown" ? "，不套用客户端优化模板。" : ""}</p>
+      <p>{info.reason}{info.id === "unknown" && (info.rewrite
+        ? "。首个系统块使用通用模板，保留后续指令。"
+        : "，不套用客户端优化模板。")}</p>
       {info.decision && <p className="harness-decision" data-blocked={info.decision.blocked} data-compatible={info.compatible}>
         <strong>{info.decision.label}</strong>　{info.decision.detail}
       </p>}
@@ -208,7 +214,7 @@ export function UsageHarnessBar(props: Props) {
             ? <img src={`/harness/${harnesses[group.id].mark}.svg`} alt="" width={16} height={16} />
             : <CircleHelp size={16} aria-hidden />}
             {harnesses[group.id].label} · {group.requests} 条</strong>
-          <span>映射声明 {group.mapped} / {group.total}</span>
+          <span>映射声明 {group.mapped} / {group.total}{group.custom && ` · 自定义 ${group.custom}`}</span>
           <span>还原调用 {group.restored} 次</span>
           {group.failures > 0 && <b>还原异常 {group.failures} 条</b>}
           {group.example && <button type="button" className="ghost" onClick={() => props.onExample(group.example)}>

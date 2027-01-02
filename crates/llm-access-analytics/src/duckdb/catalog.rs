@@ -378,6 +378,7 @@ impl TestTieredUsageCatalog {
                 test_catalog_segment_totals_for_query(&state, segment_id, segment, query);
             if query.field_filters.len() > 1 || matching_totals.is_some() {
                 segments.push(UsageCatalogSegmentMatch {
+                    publication: None,
                     segment: UsageCatalogSegment {
                         archive_path: segment.archive_path.clone(),
                         start_ms: segment.start_ms,

@@ -5,6 +5,7 @@
 //! this module. Unknown names never become Kiro capabilities.
 
 mod binding;
+mod client;
 mod verified;
 pub use verified::{DeclarationIssue, Inspection, VerifiedCatalog};
 mod rules;
@@ -33,13 +34,15 @@ struct Plan {
     compiled: usize,
     names: HashSet<String>,
     bindings: Vec<Binding>,
+    client: Vec<client::ClientFunction>,
+    client_restored: AtomicUsize,
     skipped: BTreeMap<&'static str, usize>,
     restored: AtomicUsize,
     rejected: OnceLock<&'static str>,
 }
 
-/// Shared by attempts of a single request. It never stores descriptions,
-/// call IDs, argument values, prompts or a second copy of a schema.
+/// Shared only between attempts of this request. Custom schema validators
+/// stay in memory and are never serialized into Usage.
 #[derive(Clone, Default)]
 pub struct ToolBridge(Option<Arc<Plan>>);
 
@@ -58,23 +61,31 @@ impl ToolBridge {
     /// Bounded receipt. Only reviewed rule constants may appear by name.
     pub fn receipt(&self) -> Option<Value> {
         let data = self.0.as_ref()?;
-        Some(json!({
+        let mut receipt = json!({
             "version":1,"declared":data.declared,
             "mapped":data.bindings.len(),"bindings":data.bindings,
             "skipped":data.skipped,"restored":data.restored.load(Ordering::Relaxed),
             "failure":data.rejected.get()
-        }))
+        });
+        if !data.client.is_empty() {
+            receipt["custom"] = json!(data.client.len());
+            receipt["custom_restored"] = json!(data.client_restored.load(Ordering::Relaxed));
+        }
+        Some(receipt)
     }
 
     /// Apply the exact same plan on a second lowering of the same request
     /// (e.g. model policy fallback). Refuse an inconsistent tool catalog.
     pub fn apply_again(&self, conversation: &mut Conversation) -> Result<(), &'static str> {
         let Some(plan) = self.0.as_ref() else { return Ok(()) };
-        if plan.bindings.is_empty() {
+        if plan.bindings.is_empty() && plan.client.is_empty() {
             return Ok(());
         }
         if plan.compiled != conversation.tools.len() {
             return Err("tool catalog changed");
+        }
+        for tool in &plan.client {
+            tool.check_again(conversation)?;
         }
         for binding in &plan.bindings {
             let mut matches = conversation

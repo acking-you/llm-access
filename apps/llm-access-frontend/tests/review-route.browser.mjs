@@ -42,6 +42,8 @@ try {
     const ctx = await browser.newContext({ viewport: { width, height }, colorScheme, reducedMotion: "reduce", serviceWorkers: "block" });
     const page = await ctx.newPage();
     const errors = [], reads = [];
+    let scans = 0, resume;
+    const reading = new Promise(resolve => { resume = resolve; });
     page.setDefaultTimeout(6500);
     page.on("pageerror", e => errors.push(e.message));
     await ctx.route("**/*", async route => {
@@ -59,6 +61,10 @@ try {
         reads.push(q);
         const drill = q.review_routes === "true", total = drill ? 30 : 1;
         const offset = Number(q.offset) || 0;
+        if (drill && q.source === "all" && !q.start_ms && !offset) {
+          if (++scans !== 2) return route.fulfill({ status: 202, json: { archive_scan: {completed:1, segments:3} } });
+          await reading;
+        }
         json = { events: Array.from({ length: Math.min(total - offset, Number(q.limit)) }, (_, i) => example(offset + i)),
           total, offset, has_more: offset + Number(q.limit) < total, retention_days: 7, current_rpm: 3,
           totals: { event_count: total }, ...(drill ? { review_routes: { dispatched: 12, succeeded: 6, reused: 18,
@@ -94,6 +100,20 @@ try {
     assert.equal(reads.at(-1).key_id, key.id);
     assert.equal(reads.at(-1).provider_type, "kiro");
     assert.equal(reads.at(-1).review_routes, "true");
+    assert.equal(reads.at(-1).source, "all");
+    assert.equal(reads.at(-1).progressive, "true");
+    assert.ok(Math.abs(Date.now() - Number(reads.at(-1).start_ms) - 86_400_000) < 60_000);
+    await page.getByRole("button", {name:"全部保留期"}).click();
+    await page.waitForURL(url => url.searchParams.get("review_window") === "all");
+    const progress = page.locator(".usage-archive-scan");
+    await check(progress, "progress");
+    assert.match(await progress.textContent(), /1 \/ 3/);
+    resume();
+    await progress.waitFor({state:"detached"});
+    await summary.waitFor();
+    assert.equal(scans, 2);
+    assert.deepEqual(reads.at(-1), reads.at(-2));
+    assert.equal(reads.at(-1).start_ms, undefined);
     const rows = page.locator(".console-usage-table tbody tr[data-harness]");
     const detail = page.getByRole("region", { name: "审核拒绝后的路由" });
     for (const [i, label] of ["Grok Build · 转发完成", "拒绝后未转发", "限额跳过", "Grok Build · 转发未完成", "转发状态未知"].entries()) {
@@ -118,6 +138,16 @@ try {
     await summary.waitFor();
     assert.equal(reads.at(-1).offset, "0");
     assert.equal(reads.at(-1).key_id, key.id);
+    assert.ok(reads.at(-1).start_ms, "new drilldowns start at the recent window");
+    await page.getByRole("button", {name:"全部保留期"}).click();
+    await progress.getByRole("button", {name:"切换为在线数据"}).click();
+    await page.waitForURL(url => url.searchParams.get("source") === "hot" || !url.searchParams.has("source"));
+    await progress.waitFor({state:"detached"});
+    await summary.waitFor();
+    const abortAt = scans;
+    await page.waitForTimeout(450);
+    assert.equal(scans, abortAt, "cancelled reads stop scheduling slices");
+    assert.equal(reads.at(-1).source,"hot");
     assert.deepEqual(errors, []);
     console.log("Review routes", width, colorScheme, "passed");
     await ctx.close();

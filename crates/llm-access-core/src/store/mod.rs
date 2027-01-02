@@ -194,11 +194,11 @@ pub use usage::{
     KeyUsageRollupLastUsedCount, KiroLatencyRankingQuery, KiroLatencyRankingRow,
     KiroLatencyRankingSnapshot, ProxyTrafficPoint, ProxyTrafficProxySummary, ProxyTrafficQuery,
     ProxyTrafficSnapshot, ProxyTrafficTotals, RequestUsageAccounting, UnknownHarnessGroup,
-    UsageChartPoint, UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventSource,
-    UsageEventStatusKind, UsageEventTotals, UsageFilterOptions, UsageHarnessFilter,
-    UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsReasonView, UsageMetricsSnapshot,
-    UsageMetricsStatusCodeView, UsageMetricsSummary, UsageReviewRoutes, UsageRollupApplyReport,
-    UsageRollupBatch, UsageRollupDigestMismatch,
+    UsageChartPoint, UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventScan,
+    UsageEventSource, UsageEventStatusKind, UsageEventTotals, UsageFilterOptions,
+    UsageHarnessFilter, UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsReasonView,
+    UsageMetricsSnapshot, UsageMetricsStatusCodeView, UsageMetricsSummary, UsageReviewRoutes,
+    UsageRollupApplyReport, UsageRollupBatch, UsageRollupDigestMismatch,
 };
 
 /// Default public Kiro model used after a model-level upstream policy refusal.

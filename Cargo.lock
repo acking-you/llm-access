@@ -5187,9 +5187,11 @@ name = "llm-access-kiro-ir"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "jsonschema",
  "llm-access-kiro-wire",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

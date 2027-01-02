@@ -809,6 +809,9 @@ async fn usage_worker_response(
     if let Some(content_type) = content_type {
         builder = builder.header(header::CONTENT_TYPE, content_type);
     }
+    if status == StatusCode::ACCEPTED {
+        builder = builder.header(header::CACHE_CONTROL, "private, no-store");
+    }
     builder
         .body(body)
         .unwrap_or_else(|_| internal_error("Failed to build usage worker response").into_response())
@@ -961,6 +964,26 @@ mod streaming_tests {
         assert_eq!(body.next().await.expect("last chunk").expect("body"), "last");
         assert!(body.next().await.is_none());
         assert_eq!(gate.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn archive_progress_is_not_a_usage_page_and_is_never_cached() {
+        let payload = r#"{"archive_scan":{"completed":1,"segments":3}}"#;
+        let upstream: reqwest::Response = axum::http::Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(reqwest::Body::from(payload))
+            .expect("progress")
+            .into();
+        let response = usage_worker_response(upstream, None, "worker").await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .expect("payload"),
+            payload
+        );
     }
 
     #[tokio::test]

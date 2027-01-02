@@ -68,7 +68,7 @@ impl ClosedDays {
 /// Revalidate the ordered catalog and the actual files on every read.
 /// A missing or mutable file requires the normal scan and recovery path.
 /// I/O here must always happen outside the writer's state lock.
-pub(super) fn generation(segments: &[ArchivedUsageSegment]) -> Option<Generation> {
+pub(in crate::duckdb) fn generation(segments: &[ArchivedUsageSegment]) -> Option<Generation> {
     if segments.is_empty() || segments.len() > 1024 {
         return None;
     }

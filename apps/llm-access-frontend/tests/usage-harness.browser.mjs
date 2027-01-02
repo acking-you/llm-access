@@ -101,6 +101,7 @@ try {
     const params = [];
     const suggestions = [];
     const rows = new Map();
+    let custom = false;
     page.setDefaultTimeout(9000);
     page.on("pageerror", e => errors.push(e.message));
     page.on("console", m => { if (m.type() === "error") errors.push(m.text().slice(0, 150)); });
@@ -120,6 +121,17 @@ try {
         const events = Array.from({ length: Math.min(total - offset, Number(query.limit)) }, (_, i) => {
           const id = query.harness || known[i];
           const item = request(id, offset + i, id === "unknown" ? group ?? groups[0] : undefined);
+          if (custom && i === 7) {
+            const {harness} = JSON.parse(item.routing_diagnostics_json);
+            harness.tool_count = 20;
+            Object.assign(harness.unknown_policy, {kiro_mapping: "custom", kiro_custom:18});
+            Object.assign(harness.kiro_tools, {declared:20, mapped:2, custom:18, custom_restored:1});
+            harness.kiro_tools.bindings.push({source:"readFile",target:"read_file",arguments:[]});
+            Object.assign(harness,{base_blocks:1,bytes_before:780,bytes_after:121,
+              rewrite:{version:2,path:"/instructions",model:"requested",before:780,after:121}});
+            item.harness_prompt = "Requested model: requested\nFollow project rules and respect user permissions.";
+            item.routing_diagnostics_json = JSON.stringify({harness});
+          }
           rows.set(item.id, item);
           return item;
         });
@@ -305,6 +317,17 @@ try {
     await overview.waitFor();
     assert.equal(await page.locator('#usage-accounts option[value="fixture-account"]').count(), 0);
     assert.equal(suggestions.length, 1);
+    custom = true;
+    await page.goto(base.origin + "/console/usage?source=all");
+    const clientRow = table.locator('tr[data-harness="unknown"]').filter({hasText:"自定义工具放行"});
+    await clientRow.locator(".usage-harness-badge").click();
+    await allowed.getByText(/整份目录已校验/).waitFor();
+    assert.match(await allowed.textContent(), /未识别.*自定义工具 18 个.*已还原 2 次调用.*自定义调用已校验 1 次/s);
+    await allowed.locator(".harness-compare").waitFor();
+    assert.match(await allowed.locator(".harness-compare-title").textContent(), /通用首块模板/);
+    assert.match(await allowed.locator(".harness-template pre").textContent(), /Requested model: requested/);
+    assert.doesNotMatch(await allowed.textContent(), /不套用客户端优化/);
+    await shot("custom", allowed);
     console.log("ok", width, colorScheme, "list, summary, example, inspector, signature deep link, pagination, reset");
     await context.close();
   }

@@ -119,7 +119,7 @@ function Editor({ item, data, onBack }: { item: JsonObject; data: JsonObject; on
       <span>入口审核 · {item.moderation_enabled ? "已开启" : "未开启"}</span>
       <span>审核拒绝后转发 · {item.moderation_fallback_enabled
         ? item.moderation_enabled ? "已开启" : "已开启 · 仅已有判定" : "已关闭"}</span>
-      <a href={"/console/usage?review_routes=true&provider=kiro&key=" + encodeURIComponent(text(item.id))} target="_blank" rel="noreferrer">审核分流记录 ↗</a>
+      <a href={"/console/usage?review_routes=true&source=all&provider=kiro&key=" + encodeURIComponent(text(item.id))} target="_blank" rel="noreferrer">审核分流记录 ↗</a>
       <a href="/console/policy/review-pool">审核池</a>
       <a href="/console/system/runtime">全局审核配置</a>
       <a href={"/console/usage?provider=kiro&key=" + encodeURIComponent(text(item.id))} target="_blank" rel="noreferrer">此密钥的请求追踪 ↗</a>

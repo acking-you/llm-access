@@ -286,8 +286,8 @@ fn usage_source_sql(columns: &HashSet<String>, review_routes: bool) -> String {
           AND NOT coalesce({disconnected},false) AND coalesce({error},'')='') AS review_success
       FROM (
         SELECT e.*, CASE WHEN strlen({diag}) <= 262144 AND
-             (contains({diag},'"review_fallback"') OR contains({diag},'"content_review"')
-              OR contains({diag},'"existing_ban"'))
+             (contains({diag},'"review_fallback"') OR ({status}=403 AND
+                (contains({diag},'"content_review"') OR contains({diag},'"existing_ban"'))))
            THEN json_extract_string(try_cast({diag} AS JSON),[
              '$.review_fallback.trigger', '$.review_fallback.source',
              '$.review_dispatch.started', '$.review_dispatch.receiver',

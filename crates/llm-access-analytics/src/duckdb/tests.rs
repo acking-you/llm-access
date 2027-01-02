@@ -250,6 +250,134 @@ async fn content_denial_routes_count_requests_across_pages_and_archives() {
 
 #[cfg(feature = "duckdb-runtime")]
 #[tokio::test]
+async fn interactive_archive_aggregates_resume_without_caching_hot_rows() -> anyhow::Result<()> {
+    use std::time::Duration;
+
+    use llm_access_core::store::{UsageEventScan, UsageHarnessFilter};
+
+    let root = std::env::temp_dir().join(format!(
+        "llm-archive-scan-{}-{}",
+        std::process::id(),
+        super::util::now_ms()
+    ));
+    let config = |rollover_bytes| super::TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: root.join("archive"),
+        rollover_bytes,
+        details_dir: Some(details_store_dir(&root)),
+    };
+    let diagnostics = serde_json::json!({
+        "harness": {"id": "unknown", "signature": "0123456789abcdef01234567", "tool_count": 3},
+        "review_fallback": {"trigger": "content_review", "allowed": false}
+    })
+    .to_string();
+    let event = |n: i64| {
+        let mut event = test_usage_event();
+        event.event_id = format!("scan-{n}");
+        event.status_code = 403;
+        event.created_at_ms += 1000 * n;
+        event.routing_diagnostics_json = Some(diagnostics.clone());
+        event
+    };
+    let repo = super::DuckDbUsageRepository::open_tiered(config(1))?;
+    for n in 0..3 {
+        repo.append_usage_events(&[event(2 * n), event(2 * n + 1)])
+            .await?;
+        wait_for_archived_duckdb_file_count(&root.join("archive"), n as usize + 1).await;
+    }
+    drop(repo);
+    let repo = super::DuckDbUsageRepository::open_tiered(config(u64::MAX))?;
+    let mut q = UsageEventQuery {
+        review_routes: true,
+        harness: UsageHarnessFilter::parse(Some("unknown"), None).expect("known filter"),
+        key_id: None,
+        provider_type: None,
+        model: None,
+        account_name: None,
+        endpoint: None,
+        status_code: None,
+        status_kind: None,
+        source: UsageEventSource::All,
+        start_ms: None,
+        end_ms: None,
+        limit: 1,
+        offset: 0,
+    };
+    let slice = Some(Duration::ZERO);
+    for completed in 1..3 {
+        assert_eq!(repo.read_page(q.clone(), slice).await?, UsageEventScan::Pending {
+            completed,
+            segments: 3
+        });
+    }
+    repo.append_usage_event(&event(6)).await?;
+    wait_for_tiered_usage_event(&repo, "scan-6").await;
+    let UsageEventScan::Ready(page) = repo.read_page(q.clone(), slice).await? else {
+        panic!("warm archive")
+    };
+    assert_eq!(page.total, 7);
+    assert_eq!(page.unknown_harnesses[0].request_count, 7);
+    assert_eq!(page.review_routes.expect("routes").stopped, 7);
+    assert_eq!(page.events[0].event_id, "scan-6");
+    repo.append_usage_event(&event(7)).await?;
+    wait_for_tiered_usage_event(&repo, "scan-7").await;
+    q.offset = 2;
+    q.limit = 2;
+    q.start_ms = Some(event(0).created_at_ms);
+    let UsageEventScan::Ready(page) = repo.read_page(q.clone(), slice).await? else {
+        panic!("pagination must reuse complete files")
+    };
+    assert_eq!(page.total, 8);
+    assert_eq!(page.unknown_harnesses[0].request_count, 8);
+    assert_eq!(page.events[0].event_id, "scan-5");
+    assert_eq!(page.events[1].event_id, "scan-4");
+    q.source = UsageEventSource::Archive;
+    q.start_ms = Some(event(1).created_at_ms);
+    q.end_ms = Some(event(5).created_at_ms);
+    let page = repo.list_usage_events(q.clone()).await?;
+    assert_eq!(page.total, 4);
+    assert_eq!(page.unknown_harnesses[0].request_count, 4);
+    q.key_id = Some("unrelated".into());
+    assert_eq!(repo.list_usage_events(q.clone()).await?.total, 0);
+    q.key_id = None;
+    q.review_routes = false;
+    let other = repo.scan_usage_events(q.clone()).await?;
+    let UsageEventScan::Ready(page) = other else { panic!("small files") };
+    assert_eq!(page.total, 4);
+    assert!(page.review_routes.is_none());
+
+    // A replaced file is not allowed to inherit the previous generation's
+    // summary even if the catalog has the same row count and timestamp bounds.
+    q.review_routes = true;
+    q.start_ms = None;
+    q.end_ms = None;
+    q.offset = 0;
+    q.limit = 0;
+    assert_eq!(repo.list_usage_events(q.clone()).await?.total, 6);
+    let mut files = Vec::new();
+    super::collect_files_recursive(&root.join("archive"), &mut files)?;
+    let path = files
+        .into_iter()
+        .find(|file| file.extension().is_some_and(|ext| ext == "duckdb"))
+        .expect("archived segment");
+    std::fs::rename(&path, root.join("saved"))?;
+    {
+        let conn = duckdb::Connection::open(&path)?;
+        crate::initialize_duckdb_target(&conn)?;
+        let mut writer = super::DuckDbUsageWriter::new(conn)?;
+        writer.insert_usage_events(&[super::UsageEventRow::from_usage_event(&event(0))])?;
+    }
+    let replaced = repo.list_usage_events(q).await?;
+    assert_eq!(replaced.total, 5);
+    assert_eq!(replaced.review_routes.expect("routes").stopped, 5);
+    assert_eq!(replaced.unknown_harnesses[0].request_count, 5);
+    drop(repo);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(feature = "duckdb-runtime")]
+#[tokio::test]
 async fn unknown_harness_groups_span_pages_active_and_archived_rows() {
     use llm_access_core::store::UsageHarnessFilter;
     use serde_json::json;

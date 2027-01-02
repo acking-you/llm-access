@@ -202,9 +202,12 @@ const locations = new Set(["system", "instructions", "messages.system", "input.s
 function admittedByTools(raw: JsonObject) {
   const gate = record(raw.unknown_policy);
   const tools = count(raw.tool_count);
-  return raw.id === "unknown" && gate.kiro_mapping === "complete" && gate.blocked === false &&
+  const custom = count(gate.kiro_custom);
+  const verified = gate.kiro_mapping === "complete" ? gate.kiro_custom == null || gate.kiro_custom === 0
+    : gate.kiro_mapping === "custom" && custom > 0 && custom <= tools;
+  return raw.id === "unknown" && verified && gate.blocked === false &&
     typeof gate.source === "string" && locations.has(gate.source) && gate.availability_probe !== true &&
-    !!digest(raw.signature) && tools > 0 && tools <= nativeTargets.size;
+    !!digest(raw.signature) && tools > 0 && tools <= 1024 && tools - custom <= nativeTargets.size;
 }
 
 const blockerCategories = {
@@ -231,6 +234,9 @@ function unknownDecision(raw: JsonObject) {
   if (gate.blocked === false) {
     if (admittedByTools(raw)) {
       const n = count(raw.tool_count);
+      const custom = count(gate.kiro_custom);
+      if (custom) return { blocked: false, label: "自定义工具放行",
+        detail: `整份目录已校验，内置映射 ${n - custom} 个，自定义工具 ${custom} 个。客户端身份仍未识别，继续执行常规审核和路由。` };
       return { blocked: false, label: "工具映射放行", detail: `${n} / ${n} 个工具均可与 Kiro 双向转换，继续执行常规审核和路由。` };
     }
     if (field && gate.availability_probe === true) {
@@ -266,6 +272,7 @@ const nativeSkips: Record<string, string> = {
   history: "历史调用不兼容", pinned: "客户端指定了工具", budget: "超出映射上限",
 };
 const mappingFailures = {
+  reserved: "工具名无效或已保留", instructions: "无法安全定位首个系统块",
   ...nativeSkips, declarations: "缺少可核验的直接工具声明", ambiguous: "存在多种参数映射",
 };
 const issueReasons = {
@@ -328,11 +335,16 @@ const nativeErrors: Record<string, string> = {
   argument_shape: "参数与客户端声明不符", invalid_sequence: "调用顺序或 ID 冲突",
   undeclared: "模型返回了未声明的工具", incomplete: "工具调用未完整返回", budget: "调用超出处理上限",
 };
-function nativeReceipt(value: unknown) {
+function nativeReceipt(value: unknown, expectedCustom: number) {
   const raw = record(value);
   const total = count(raw.declared);
   const mapped = count(raw.mapped);
-  if (raw.version !== 1 || !total || mapped > total || mapped > nativeTargets.size ||
+  const custom = count(raw.custom);
+  const customRestored = count(raw.custom_restored);
+  if (custom !== expectedCustom || (raw.custom != null && raw.custom !== custom) ||
+      (raw.custom_restored != null && raw.custom_restored !== customRestored) ||
+      (custom ? custom + mapped !== total : customRestored > 0)) return;
+  if (raw.version !== 1 || !total || !natural(raw.mapped, nativeTargets.size) || mapped > total ||
       !Array.isArray(raw.bindings) || raw.bindings.length !== mapped) return;
   const seen = new Set<string>();
   const bindings = [];
@@ -357,7 +369,8 @@ function nativeReceipt(value: unknown) {
     return amount ? [title + " × " + amount] : [];
   });
   const failure = raw.failure == null ? "" : labelFor(nativeErrors, raw.failure) || "返回格式异常";
-  return { total, mapped, bindings, skipped, restored: count(raw.restored), failure };
+  return { total, mapped, bindings, skipped, restored: count(raw.restored) + customRestored, failure,
+    ...(custom ? { custom, customRestored } : {}) };
 }
 
 export function readHarness(diagnostics: JsonObject) {
@@ -371,17 +384,19 @@ export function readHarness(diagnostics: JsonObject) {
     : id === "legacy" ? "这条日志没有保存客户端识别结果，未计入未知来源"
     : id === "unavailable" ? "未读取到可检查的请求体"
     : shape?.confirmed ? "已通过工具名称和参数结构识别" : "已匹配工具签名";
-  const before = mark ? count(raw.bytes_before) : 0;
-  const after = mark ? count(raw.bytes_after) : 0;
+  const compatible = admittedByTools(raw);
+  const custom = compatible ? count(record(raw.unknown_policy).kiro_custom) : 0;
+  const template = mark || custom;
+  const before = template ? count(raw.bytes_before) : 0;
+  const after = template ? count(raw.bytes_after) : 0;
   const identities = mark ? count(raw.identity_blocks) : 0;
   const changed = before > 0 && (after > 0 || identities > 0);
   const saved = changed ? Math.max(0, before - after) : 0;
-  const rewrite = mark && changed && raw.base_blocks === 1 ? receipt(raw.rewrite) : undefined;
+  const rewrite = template && changed && raw.base_blocks === 1 ? receipt(raw.rewrite) : undefined;
   const client = id === "internal" || id === "legacy" ? undefined : readClient(raw.client);
-  const retained = mark && !rewrite ? labelFor(keepReasons, raw.retained) : "";
-  const compatible = admittedByTools(raw);
-  const receiptPlan = mark || compatible ? nativeReceipt(raw.kiro_tools) : undefined;
-  const native = compatible && (receiptPlan?.mapped !== raw.tool_count || receiptPlan?.total !== raw.tool_count)
+  const retained = template && !rewrite ? labelFor(keepReasons, raw.retained) : "";
+  const receiptPlan = mark || compatible ? nativeReceipt(raw.kiro_tools, custom) : undefined;
+  const native = compatible && (receiptPlan?.mapped !== count(raw.tool_count) - custom || receiptPlan?.total !== raw.tool_count)
     ? undefined : receiptPlan;
   return {
     id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape, identities,
@@ -404,7 +419,7 @@ export type HarnessInfo = ReturnType<typeof readHarness>;
 export function pageToolMappings(rows: ReadonlyArray<{ info: HarnessInfo; eventId: string }>) {
   const groups = new Map<HarnessId, {
     id: HarnessId; requests: number; mapped: number; total: number; restored: number;
-    failures: number; example: string;
+    failures: number; example: string; custom?: number;
   }>();
   let requests = 0;
   let restored = 0;
@@ -415,6 +430,7 @@ export function pageToolMappings(rows: ReadonlyArray<{ info: HarnessInfo; eventI
     requests++;
     group.requests++;
     group.mapped += native.mapped;
+    if (native.custom) group.custom = (group.custom ?? 0) + native.custom;
     group.total += native.total;
     restored += native.restored;
     group.restored += native.restored;

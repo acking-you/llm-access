@@ -1,5 +1,5 @@
 import type { JsonObject, JsonValue } from "./model";
-import { queryString } from "./model";
+import { isObject, queryString } from "./model";
 import { fetchAndReadWithLifecycle, fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
 import type { PoolView, ReviewSample, SampleResponse, ReviewPoolPolicy } from "./review-pool";
@@ -82,6 +82,50 @@ function json(method: string, body?: JsonValue): RequestInit {
     method,
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   };
+}
+
+export type ArchiveScan = { completed: number; segments: number };
+
+function nextArchiveSlice(signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, 250);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+// Only a progress envelope advances this loop. Every read has a separate
+// lifecycle and releases the shared query slot before the next slice.
+async function usagePage(url: string, signal?: AbortSignal, progress?: (scan: ArchiveScan) => void) {
+  const deadline = Date.now() + 5 * 60_000;
+  let furthest = 0;
+  let stalled = 0;
+  for (let attempt = 0; attempt < 160 && Date.now() < deadline; attempt++) {
+    signal?.throwIfAborted();
+    const page = await request<JsonObject>(url, { signal }, { readBody: true });
+    signal?.throwIfAborted();
+    if (!("archive_scan" in page)) return page;
+    const scan = page.archive_scan;
+    if (!isObject(scan) || "events" in page || "total" in page ||
+        typeof scan.completed !== "number" || !Number.isSafeInteger(scan.completed) ||
+        typeof scan.segments !== "number" || !Number.isSafeInteger(scan.segments) ||
+        scan.completed < 1 || scan.completed >= scan.segments) {
+      throw new Error("无法确认归档进度，请重新查询。");
+    }
+    stalled = scan.completed > furthest ? 0 : stalled + 1;
+    if (stalled >= 4) break;
+    furthest = Math.max(furthest, scan.completed);
+    progress?.({ completed: scan.completed, segments: scan.segments });
+    await nextArchiveSlice(signal);
+  }
+  throw new Error("归档统计尚未完成，请缩小时间范围或重新查询。");
 }
 
 export interface UsageQuery {
@@ -194,9 +238,10 @@ export const gatewayApi = {
   upstreams: () => request<JsonObject>("/admin/kiro-gateway/anthropic-upstreams"),
   cacheStats: (signal?: AbortSignal) => request<JsonObject>("/admin/kiro-gateway/cache-stats", { signal }),
   dispatchCache: () => request<JsonObject>("/admin/llm-gateway/dispatch-cache"),
-  usage: (query: UsageQuery, signal?: AbortSignal) => {
-    return request<JsonObject>(
+  usage: (query: UsageQuery, signal?: AbortSignal, progress?: (scan: ArchiveScan) => void) => {
+    return usagePage(
       `/admin/llm-gateway/usage${queryString({
+        progressive: (query.source === "archive" || query.source === "all") && !!(query.review_routes || query.harness),
         limit: query.limit ?? 50,
         offset: query.offset ?? 0,
         review_routes: query.review_routes,
@@ -213,7 +258,8 @@ export const gatewayApi = {
         end_ms: query.end_ms,
         provider_type: query.provider || undefined,
       })}`,
-      { signal },
+      signal,
+      progress,
     );
   },
   usageDetail: (id: string, signal?: AbortSignal) =>

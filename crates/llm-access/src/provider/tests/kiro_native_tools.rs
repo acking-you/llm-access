@@ -41,6 +41,10 @@ fn reply(responses: bool, invalid: bool, structured: bool) -> Response {
         json!({"path":"file_path-example","text":"content \n🚲"})
     }
     .to_string();
+    tool_reply(responses, name, &args)
+}
+
+fn tool_reply(responses: bool, name: &str, args: &str) -> Response {
     if responses {
         let item = json!({"type":"function_call","id":"fc_1","call_id":"toolu_1","name":name,"arguments":args,"status":"completed"});
         let frames = [
@@ -133,6 +137,18 @@ async fn peer(responses: bool, seen: Arc<Mutex<Vec<Value>>>) -> LocalPeer {
                 ];
                 let data=frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
                 return ([(header::CONTENT_TYPE,"text/event-stream")],data).into_response();
+            }
+            // Reply with the name actually advertised on this transport. Kiro
+            // may shorten or sanitize a gateway-qualified Responses function.
+            let custom = if responses {
+                body.pointer("/tools/2/name")
+            } else {
+                body.pointer("/conversationState/currentMessage/userInputMessage/userInputMessageContext/tools/2/toolSpecification/name")
+            };
+            if let Some(name) = custom.and_then(Value::as_str).filter(|n| n.contains("client_fn_0")) {
+                let response = tool_reply(responses, name, r#"{"payload":"ok-result"}"#);
+                captured.lock().expect("capture").push(body);
+                return response;
             }
             let invalid = body.to_string().contains("reject-test");
             let structured = body.to_string().contains("sf_emit_structured_output");
@@ -562,6 +578,83 @@ async fn unknown_kiro_catalog_needs_no_minimum_score_and_round_trips_without_rew
 }
 
 #[tokio::test]
+async fn custom_catalog_preserves_client_calls_and_the_following_rules_across_both_transports() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    for responses in [false, true] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _peer = peer(responses, captured.clone()).await;
+        for client in [false, true] {
+            for stream in [false, true] {
+                let mut tools = vec![
+                    tool("writeFile", &["filePath", "content"], client),
+                    tool("readFile", &["filePath"], client),
+                ];
+                for index in 0..18 {
+                    tools.push(tool(&format!("client_fn_{index}"), &["payload"], client));
+                }
+                let (path, body) = if client {
+                    (
+                        "/v1/responses",
+                        json!({
+                            "model":"claude-opus-5.5","instructions":"fixture-base-instruction","tools":tools,"stream":stream,
+                            "input":[{"role":"system","content":"fixture-project-appendix"},
+                                {"role":"developer","content":"fixture-developer-rule"},
+                                {"role":"user","content":"continue fixture"},
+                                {"type":"function_call","name":"client_fn_0","call_id":"call_old","arguments":r#"{"payload":"before"}"#},
+                                {"type":"function_call_output","call_id":"call_old","output":"fixture-result-ok"}],
+                            "max_output_tokens":256
+                        }),
+                    )
+                } else {
+                    (
+                        "/api/kiro-gateway/v1/messages",
+                        json!({
+                            "model":"claude-opus-5.5","system":[{"type":"text","text":"fixture-base-instruction"},{"type":"text","text":"fixture-project-appendix"}],
+                            "tools":tools,"stream":stream,"messages":[{"role":"user","content":"continue fixture"},
+                                {"role":"assistant","content":[{"type":"tool_use","name":"client_fn_0","id":"call_old","input":{"payload":"before"}}]},
+                                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_old","content":"fixture-result-ok"}]}],
+                            "max_tokens":256
+                        }),
+                    )
+                };
+                let (status, reply, diag) = send(path, body).await;
+                assert_eq!(status, StatusCode::OK, "{reply} {diag}");
+                let h = &diag["harness"];
+                assert_eq!(h["id"], "unknown");
+                assert_eq!(h["unknown_policy"]["kiro_mapping"], "custom", "{h}");
+                assert_eq!(h["unknown_policy"]["kiro_custom"], 18);
+                assert_eq!(h["unknown_policy"]["blocked"], false);
+                assert_eq!(h["kiro_tools"]["mapped"], 2);
+                assert_eq!(h["kiro_tools"]["custom"], 18);
+                assert_eq!(h["kiro_tools"]["custom_restored"], 1, "{reply} {h}");
+                assert_eq!(
+                    h["rewrite"]["path"],
+                    if client { "/instructions" } else { "/system/0/text" }
+                );
+                assert!(!h.to_string().contains("client_fn_"));
+                assert!(!h.to_string().contains("fixture-base-instruction"));
+                let requests = std::mem::take(&mut *captured.lock().expect("requests"));
+                assert_eq!(requests.len(), 1);
+                let wire = requests[0].to_string();
+                assert!(!wire.contains("fixture-base-instruction"));
+                assert!(wire.contains("Requested model: claude-opus-5.5"), "{wire}");
+                assert!(wire.contains("fixture-project-appendix"));
+                if client {
+                    assert!(wire.contains("fixture-developer-rule"));
+                }
+                assert_eq!(wire.matches("fixture-result-ok").count(), 1);
+                assert!(
+                    reply.contains("client_fn_0")
+                        && reply.contains("ok-result")
+                        && !reply.contains("mcp__responses__"),
+                    "{reply}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_dispatch() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -570,7 +663,7 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
         "messages":[{"role":"user","content":"do work"}],"tools":[tool("Write",&["file_path","content"],false)]});
     let mut partial = base.clone();
     partial["tools"].as_array_mut().expect("fixture").push(tool(
-        "customPrivateFunction",
+        "sf_emit_structured_output_shadow",
         &["cmd"],
         false,
     ));
@@ -581,7 +674,7 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
     let mut history = base;
     history["messages"] = json!([{"role":"assistant","content":[{"type":"tool_use","name":"Write","id":"t","input":{"text":"unrelated"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"result"}]}]);
     for (body, reason) in
-        [(partial, "no_equivalent"), (pinned, "pinned"), (invalid, "schema"), (history, "history")]
+        [(partial, "reserved"), (pinned, "pinned"), (invalid, "schema"), (history, "history")]
     {
         let (status, _, diag, event) = send_metered("/api/kiro-gateway/v1/messages", body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{diag}");
@@ -590,12 +683,12 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
         let gate = &diag["harness"]["unknown_policy"];
         assert_eq!(gate["kiro_mapping"], reason, "{diag}");
         let blocker = match reason {
-            "no_equivalent" => json!({"position":2,"category":"other"}),
+            "reserved" => json!({"position":2,"category":"other"}),
             "schema" => json!({"position":1,"category":"write"}),
             _ => serde_json::Value::Null,
         };
         assert_eq!(gate["kiro_blocker"], blocker);
-        if reason == "no_equivalent" {
+        if reason == "reserved" {
             let contract = &gate["kiro_checks"]["issues"][0]["contract"];
             let signature = contract["signature"].as_str().expect("fingerprint");
             assert_eq!(signature.len(), 24);
@@ -604,7 +697,7 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
                 gate["kiro_checks"],
                 json!({
                     "checked":2, "compatible":1,
-                    "issues":[{"position":2,"category":"other","reason":"no_equivalent","shape":"command",
+                    "issues":[{"position":2,"category":"other","reason":"reserved","shape":"command",
                         "contract":{"fields":1,"required":1,"signature":signature}}]
                 })
             );
@@ -613,7 +706,9 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
         }
         assert!(diag["harness"]["kiro_tools"].is_null());
         assert!(!diag.to_string().contains("private instruction"));
-        assert!(!diag.to_string().contains("customPrivateFunction"));
+        assert!(!diag
+            .to_string()
+            .contains("sf_emit_structured_output_shadow"));
     }
     assert!(calls.lock().expect("calls").is_empty());
 }

@@ -179,6 +179,25 @@ The filtered scan reads bounded inline diagnostics (up to 256 KiB) and
 structured flags. It does not open raw payload files. Normal list queries
 skip the additional JSON extraction.
 
+Review links that include archives open the last 24 hours unless the
+operator chooses dates or **全部保留期** (`review_window=all` in the console).
+The API honors explicit time bounds and leaves unrestricted reads available.
+For archive or combined queries with a review or harness filter, clients
+can opt into `progressive=true`. An HTTP 202 response contains only
+`archive_scan.completed` and `archive_scan.segments`. Repeat the same GET
+after a short delay, or cancel it. Only HTTP 200 contains a complete page.
+No continuation token, task or partial count is required.
+
+The worker reuses per-file totals for sealed generations with identical
+filters. It reads current hot rows and page contents on demand. Each read
+rechecks catalog membership and publication identity. A sealed file must
+be republished through the catalog after repair. The worker reloads legacy
+Valkey entries from PostgreSQL and checks physical metadata for file-only
+catalogs. The worker yields
+between files on a time budget and stops after disconnects. The shared
+cache holds at most 2,048 aggregates and 8,192 unknown-source summaries.
+It retains no events, raw diagnostics, prompts or filter text.
+
 ## Client harnesses
 
 The console starts with the hot store. Select all sources to include the
@@ -290,9 +309,15 @@ never grants this exception. Authentication and all other checks still apply.
 
 With both switches enabled, an unknown Kiro request can also enter normal
 review when every declared function passes the [reversible mapping
-check](kiro-client-tools.md#unknown-clients). In this case
-`unknown_policy.kiro_mapping` is `complete`, `blocked` is false, and the
-identity remains `unknown`. A failed check records a fixed reason. If a
+check](kiro-client-tools.md#unknown-clients). The identity stays `unknown`
+and `blocked` is false. `unknown_policy.kiro_mapping` is `complete` for
+fully native catalogs or `custom` for catalogs with checked client-owned
+functions. In the latter case `kiro_custom` counts approved declarations.
+The separate `kiro_tools` receipt records native `mapped` and `restored`
+counts plus `custom` and `custom_restored` counts when present. Restored
+calls have passed argument checks. The client decides whether to run them.
+
+A failed check records a fixed reason. If a
 declaration cannot be mapped, `unknown_policy.kiro_blocker` records its
 one-based position and an allowlisted operation category. The receipt
 excludes private tool names, plugin namespaces, schemas and arguments.

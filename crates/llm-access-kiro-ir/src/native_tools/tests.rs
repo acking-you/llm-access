@@ -783,3 +783,195 @@ fn a_required_native_read_path_preserves_optional_aliases_without_overwriting_th
         }
     }
 }
+
+#[test]
+fn custom_functions_are_checked_end_to_end_without_becoming_native_tools() {
+    let mut declarations = vec![decl("Write", "file_path content"), decl("readFile", "filePath")];
+    for i in 0..18 {
+        declarations.push(decl(&format!("client_{i}"), "payload"));
+    }
+    let raw = direct(&declarations);
+    let proof = VerifiedCatalog::verify_with_client_functions(
+        &raw,
+        20,
+        None,
+        std::convert::identity,
+        |_| {},
+    )
+    .expect("all verified");
+    assert_eq!(proof.custom_count(), 18);
+    let mut input = ir(declarations.clone());
+    let bridge = proof
+        .bind(&mut input, &Default::default(), None)
+        .expect("compiled");
+    assert_eq!(input.tools[0].tool_specification.name, "fs_write");
+    assert_eq!(input.tools[1].tool_specification.name, "read_file");
+    assert_eq!(json!(&input.tools[2..]), json!(&declarations[2..]));
+    let mut stream = ToolStream::new(&bridge);
+    assert!(stream.active());
+    assert!(stream
+        .push(&call("one", "client_0", r#"{"pay"#, false))
+        .expect("start")
+        .is_empty());
+    assert!(stream
+        .push(&call("two", "read_file", r#"{"path":"p"}"#, true))
+        .expect("next")
+        .is_empty());
+    let out = stream
+        .push(&call("one", "", r#"load":"yes"}"#, true))
+        .expect("done");
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].name, "client_0");
+    assert_eq!(out[0].input, r#"{"payload":"yes"}"#);
+    assert_eq!(out[1].name, "readFile");
+    assert_eq!(out[1].input, r#"{"filePath":"p"}"#);
+    stream.finish().expect("complete");
+    let report = bridge.receipt().expect("receipt");
+    assert_eq!(report["mapped"], 2);
+    assert_eq!(report["custom"], 18);
+    assert_eq!(report["custom_restored"], 1);
+    assert!(!report.to_string().contains("client_0"));
+    assert!(!report.to_string().contains("payload"));
+    let mut retry = ir(declarations.clone());
+    bridge.apply_again(&mut retry).expect("same catalog");
+    let mut changed = ir(declarations);
+    changed.tools[3].tool_specification.input_schema.json["properties"]["payload"]["enum"] =
+        json!(["other"]);
+    assert!(bridge.apply_again(&mut changed).is_err());
+    assert!(proof.bind(&mut changed, &Default::default(), None).is_err());
+}
+
+#[test]
+fn custom_only_call_keeps_original_constraints_and_rejects_malformed_arguments() {
+    let mut input = ir(vec![decl("client_query", "payload")]);
+    input.tools[0].tool_specification.input_schema.json["properties"]["payload"] = json!({
+        "type":"object","properties":{"index":{"type":"integer","minimum":0}},"required":["index"]
+    });
+    let request = direct(&input.tools);
+    let proof = VerifiedCatalog::verify_with_client_functions(
+        &request,
+        1,
+        None,
+        std::convert::identity,
+        |_| {},
+    )
+    .expect("valid client");
+    let bridge = proof
+        .bind(&mut input, &Default::default(), None)
+        .expect("bound");
+    let mut stream = ToolStream::new(&bridge);
+    assert!(stream.active());
+    assert_eq!(
+        stream
+            .push(&call("t", "client_query", r#"{"payload":{"index":1}}"#, true))
+            .expect("ok")
+            .len(),
+        1
+    );
+    for (name, args, reason) in [
+        ("client_query", r#"{"payload":{"index":-1}}"#, "argument_shape"),
+        ("client_query", r#"{"payload":{"index":0},"undeclared":1}"#, "argument_shape"),
+        ("client_query", r#"{"payload":{},"payload":{}}"#, "argument_json"),
+        ("client_query", "{}", "argument_shape"),
+        ("unrelated", "{}", "undeclared"),
+    ] {
+        assert_eq!(
+            ToolStream::new(&bridge)
+                .push(&call("t", name, args, true))
+                .err(),
+            Some(reason)
+        );
+    }
+    let mut history = request;
+    history["messages"] = json!([{"role":"assistant","content":[{"type":"tool_use","name":"client_query","input":{"payload":{"index":-1}}}]}]);
+    assert_eq!(
+        VerifiedCatalog::verify_with_client_functions(
+            &history,
+            1,
+            None,
+            std::convert::identity,
+            |_| {}
+        )
+        .err(),
+        Some("history")
+    );
+}
+
+#[test]
+fn a_custom_mapping_cannot_mask_a_collision_or_broken_contract() {
+    let verify = |raw: &Value| {
+        VerifiedCatalog::verify_with_client_functions(
+            raw,
+            raw["tools"].as_array().expect("tools").len(),
+            None,
+            std::convert::identity,
+            |_| {},
+        )
+        .err()
+    };
+    for (name, reason) in [
+        ("web_search", "reserved"),
+        ("mcp__responses__private", "reserved"),
+        ("sf_emit_structured_output_1", "reserved"),
+        ("Write", "schema"),
+    ] {
+        assert_eq!(verify(&direct(&[decl("extension", "q"), decl(name, "x")])), Some(reason));
+    }
+    assert_eq!(
+        verify(&direct(&[decl("extension", "q"), decl("EXTENSION", "x")])),
+        Some("collision")
+    );
+    let mut raw = direct(&[decl("extension", "q")]);
+    raw["tools"][0]["type"] = json!("web_search_20250305");
+    assert_eq!(verify(&raw), Some("declarations"));
+    for schema in [
+        json!({"type":"array","properties":{}}),
+        json!({"type":"object","properties":{"x":{"type":"invalid"}}}),
+        json!({"type":"object","properties":{"x":{"$ref":"https://invalid.invalid/x"}}}),
+        json!({"type":"object","properties":{},"required":["missing"]}),
+    ] {
+        assert_eq!(
+            verify(&json!({"tools":[{"name":"extension","input_schema":schema}],"messages":[]})),
+            Some("schema")
+        );
+    }
+}
+
+#[test]
+fn empty_custom_schema_and_qualified_alias_require_exact_argument_and_name_checks() {
+    let qualified = "mcp__responses__plugin:status";
+    let wire = "mcp_responses_plugin_status_98765432";
+    let mut input = ir(vec![decl(wire, "")]);
+    input.tools[0].tool_specification.input_schema.json =
+        json!({"type":"object","additionalProperties":false});
+    let mut request = direct(&input.tools);
+    request["tools"][0]["name"] = json!(qualified);
+    let names = BTreeMap::from([(qualified.to_owned(), "plugin:status".to_owned())]);
+    let proof = VerifiedCatalog::verify_with_client_functions(
+        &request,
+        1,
+        Some(&names),
+        std::convert::identity,
+        |_| {},
+    )
+    .expect("custom tool");
+    assert_eq!(proof.custom_count(), 1);
+    assert!(proof.bind(&mut input, &Default::default(), None).is_err());
+    let aliases = std::collections::HashMap::from([(wire.to_owned(), qualified.to_owned())]);
+    let bridge = proof.bind(&mut input, &aliases, None).expect("alias");
+    assert!(ToolStream::new(&bridge)
+        .push(&call("one", wire, "{}", true))
+        .is_ok());
+    for (name, args, why) in [
+        (wire, r#"{"unlisted":true}"#, "argument_shape"),
+        (qualified, "{}", "undeclared"),
+        ("plugin:status", "{}", "undeclared"),
+    ] {
+        assert_eq!(
+            ToolStream::new(&bridge)
+                .push(&call("two", name, args, true))
+                .err(),
+            Some(why)
+        );
+    }
+}

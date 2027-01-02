@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 bytes = { workspace = true }
+jsonschema = { workspace = true }
+sha2 = { workspace = true }
 llm-access-kiro-wire = { path = "../llm-access-kiro-wire" }
 serde = { workspace = true }
 serde_json = { workspace = true }

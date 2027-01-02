@@ -807,6 +807,21 @@ pub struct UsageReviewRoutes {
     pub unverified: usize,
 }
 
+/// An interactive scan only publishes a page after all partitions agree.
+/// Pending counts refer to immutable partitions, never to usage events.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageEventScan {
+    /// Full totals, including current hot rows, and the requested page.
+    Ready(Box<UsageEventPage>),
+    /// Repeat the same read to continue warming immutable aggregates.
+    Pending {
+        /// Number of archive partitions already processed.
+        completed: usize,
+        /// Number of candidate archive partitions in the current catalog.
+        segments: usize,
+    },
+}
+
 /// Usage-event page returned by the analytics store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageEventPage {
