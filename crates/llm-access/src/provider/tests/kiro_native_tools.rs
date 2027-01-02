@@ -12,7 +12,7 @@ const ENDPOINTS: [&str; 3] = [
     "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
 ];
 
-struct LocalPeer {
+pub(super) struct LocalPeer {
     prior: [Option<std::ffi::OsString>; 3],
     server: tokio::task::JoinHandle<()>,
 }
@@ -98,7 +98,7 @@ fn parallel_search(invalid: bool) -> Response {
         .into_response()
 }
 
-async fn peer(responses: bool, seen: Arc<Mutex<Vec<Value>>>) -> LocalPeer {
+pub(super) async fn peer(responses: bool, seen: Arc<Mutex<Vec<Value>>>) -> LocalPeer {
     gateway::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
     let app = Router::new().fallback(move |request: Request<Body>| {
         let captured = Arc::clone(&seen);
@@ -297,8 +297,10 @@ async fn kiro_native_tools_restore_eight_dsh_search_calls_to_each_client_once() 
             assert_eq!(wire.len(), 1, "{status} {body}");
             let harness = &diagnostics["harness"];
             assert_eq!(harness["id"], "dsh", "{harness}");
-            assert_eq!(harness["kiro_tools"]["mapped"], 3);
-            assert_eq!(harness["kiro_tools"]["skipped"]["same_name"], 1);
+            assert_eq!(harness["kiro_tools"]["mapped"], 4);
+            assert_eq!(harness["kiro_tools"]["mcp"], 2);
+            assert!(wire[0].to_string().contains("mcp_client_pwsh"));
+            assert!(wire[0].to_string().contains("mcp_client_plugin_manager"));
             assert_eq!(harness["kiro_tools"]["restored"], 8, "{harness} {body}");
             assert_eq!(diagnostics["protocol_attempts"][0]["response_terminal"]["calls"], 8);
             assert_eq!(status, StatusCode::OK);
@@ -459,12 +461,14 @@ async fn kiro_native_tools_round_trip_in_both_protocols_without_changing_identit
                         assert!(end.is_null());
                     }
                     assert_eq!(receipt["mapped"], 2, "{status} {harness} {body}");
-                    assert_eq!(receipt["skipped"]["no_equivalent"], 1);
+                    assert_eq!(receipt["mcp"], 1);
+                    assert_eq!(receipt["policy"], "claude_builtin_mcp");
                     assert!(!receipt.to_string().contains("private-value"));
                     assert!(!body.contains("fs_write"), "{body}");
                     let wire = std::mem::take(&mut *captured.lock().expect("calls"));
                     assert_eq!(wire.len(), 1, "{status} {body}");
                     let wire = &wire[0];
+                    assert!(wire.to_string().contains("mcp_client_taskcreate"));
                     assert!(!wire.to_string().contains("You are Claude Code"));
                     if !client {
                         assert!(wire.to_string().contains("use `str_replace` tool"));
@@ -625,12 +629,19 @@ async fn custom_catalog_preserves_client_calls_and_the_following_rules_across_bo
                 assert_eq!(h["unknown_policy"]["kiro_custom"], 18);
                 assert_eq!(h["unknown_policy"]["blocked"], false);
                 assert_eq!(h["kiro_tools"]["mapped"], 2);
-                assert_eq!(h["kiro_tools"]["custom"], 18);
-                assert_eq!(h["kiro_tools"]["custom_restored"], 1, "{reply} {h}");
+                assert_eq!(h["kiro_tools"]["mcp"], 18);
+                assert_eq!(h["kiro_tools"]["mcp_restored"], 1, "{reply} {h}");
+                assert!(h["kiro_tools"].get("custom").is_none());
                 assert_eq!(
                     h["rewrite"]["path"],
                     if client { "/instructions" } else { "/system/0/text" }
                 );
+                let catalog = &diag["kiro_tool_catalog"];
+                assert_eq!(catalog["total"], 20);
+                assert_eq!(catalog["entries"][0], json!(["writeFile","builtin","fs_write"]));
+                assert_eq!(catalog["entries"][2], json!(["client_fn_0","mcp","mcp_client_client_fn_0"]));
+                assert!(!catalog.to_string().contains("payload"));
+                assert!(!catalog.to_string().contains("fixture-result"));
                 assert!(!h.to_string().contains("client_fn_"));
                 assert!(!h.to_string().contains("fixture-base-instruction"));
                 let requests = std::mem::take(&mut *captured.lock().expect("requests"));
@@ -643,6 +654,9 @@ async fn custom_catalog_preserves_client_calls_and_the_following_rules_across_bo
                     assert!(wire.contains("fixture-developer-rule"));
                 }
                 assert_eq!(wire.matches("fixture-result-ok").count(), 1);
+                assert!(wire.matches("mcp_client_client_fn_0").count() >= 2);
+                assert!(!wire.contains(r#""name":"client_fn_0""#));
+                assert!(!reply.contains("mcp_client_"));
                 assert!(
                     reply.contains("client_fn_0")
                         && reply.contains("ok-result")

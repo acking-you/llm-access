@@ -189,8 +189,10 @@ async fn provider_entry_inner(
                 },
             }
         }
-        let mut check = (key.provider_type == "kiro" && state.kiro_native_tools
-            && state.block_unknown_with_system).then(|| super::instructions::ToolCheck {
+        let mut check = (key.provider_type == "kiro" && state.kiro_native_tools)
+            .then(|| super::instructions::ToolCheck {
+                context: &context,
+                enforce: state.block_unknown_with_system,
                 names: reply.as_ref().map(|reply| reply.function_names()),
                 verified: None,
             });

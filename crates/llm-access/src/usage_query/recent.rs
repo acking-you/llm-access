@@ -177,6 +177,8 @@ fn brief(value: &mut Value) {
                 | "session_priority"
                 | "request_chain"
                 | "harness"
+                | "kiro_tool_catalog"
+                | "kiro_tool_policy"
                 | "liftgate"
                 | "liftgate_admission"
                 | "liftgate_recovery"
@@ -340,6 +342,15 @@ fn prepare_entry(event: &UsageEvent, running: bool) -> Option<Entry> {
         live_summary_only: !data.is_object(),
     };
     let mut bytes = serde_json::to_vec(&snapshot).ok()?;
+    if bytes.len() > MAX_RECORD_BYTES
+        && data
+            .as_object_mut()
+            .and_then(|v| v.remove("kiro_tool_catalog"))
+            .is_some()
+    {
+        snapshot.summary.routing_diagnostics_json = Some(data.to_string());
+        bytes = serde_json::to_vec(&snapshot).ok()?;
+    }
     if bytes.len() > MAX_RECORD_BYTES {
         snapshot.summary.routing_diagnostics_json = None;
         snapshot.live_summary_only = true;

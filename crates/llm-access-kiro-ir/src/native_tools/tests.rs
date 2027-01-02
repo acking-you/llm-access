@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use super::*;
 use crate::{Assistant, EffectiveRequest, Output, Protocol, UserPart};
 
+mod claude;
+
 fn decl(name: &str, keys: &str) -> Tool {
     let mut properties = serde_json::Map::new();
     for key in keys.split_whitespace() {

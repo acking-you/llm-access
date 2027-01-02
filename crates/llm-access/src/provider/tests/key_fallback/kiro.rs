@@ -972,6 +972,78 @@ fn explicit_kiro_graph(native: bool, first_status_retry: bool) -> FallbackConfig
 }
 
 #[tokio::test]
+async fn kiro_incompatible_tool_skips_only_the_native_pool_and_records_one_chain() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let primary = Arc::new(Mutex::new(Vec::new()));
+    let _peer = super::super::kiro_native_tools::peer(false, primary.clone()).await;
+    for stream in [false, true] {
+        let fixture = TargetFixture {
+            first_status: 200,
+            ..Default::default()
+        };
+        let calls = fixture.calls.clone();
+        let (mut state, store, server) = setup(fixture).await;
+        state.kiro_native_tools = true;
+        state.route_store = static_kiro_route_store();
+        let (parts, _) = kiro_request(stream).into_parts();
+        // The name alone must not turn an incompatible caller function into
+        // Kiro's file reader or silently broaden it to another operation.
+        let payload = json!({
+            "model":"claude-opus-4-6", "max_tokens":128, "stream":stream,
+            "messages":[{"role":"user","content":"Use the tool"}],
+            "tools":[{"name":"read_file","description":"Read a fixture",
+                "input_schema":{"type":"object","properties":{"fixture":{"type":"string"}},"required":["fixture"]}}]
+        });
+        let response = super::super::super::provider_entry(
+            state,
+            Request::from_parts(parts, Body::from(payload.to_string())),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        wait_for_usage_event_count(&store, 1).await;
+        assert!(primary.lock().expect("primary").is_empty());
+        let managed = calls.lock().expect("target");
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].1["tools"][0]["name"], "read_file");
+        assert!(managed[0].1["tools"][0].to_string().contains("fixture"));
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].session_blocked);
+        let log: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        let chain = log["request_chain"]["attempts"]
+            .as_array()
+            .expect("attempts");
+        assert_eq!(chain.len(), 2, "{chain:?}");
+        let first = &chain[0];
+        assert_eq!(
+            log["kiro_tool_catalog"]["entries"][0],
+            json!(["read_file", "invalid", "schema"])
+        );
+        assert_eq!(log["kiro_tool_catalog"]["failure"]["position"], 1);
+        assert_eq!(first["error_class"], "kiro_tool_incompatible");
+        assert_eq!(
+            first["routing_diagnostics_json"]["kiro_tool_policy"],
+            json!({
+                "version":1,"action":"skip","sent":false,"reason":"schema","declared":1,
+            })
+        );
+        assert_eq!(first["routing_diagnostics_json"]["protocol_attempts"], json!([]));
+        assert_eq!(chain[1]["status_code"], 200);
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn kiro_budget_compaction_exhaustion_stops_native_and_graph_fallback() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let captured = Arc::new(CapturedKiroUpstream::default());

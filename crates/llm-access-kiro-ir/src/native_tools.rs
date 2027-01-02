@@ -5,8 +5,10 @@
 //! this module. Unknown names never become Kiro capabilities.
 
 mod binding;
+mod claude;
 mod client;
 mod verified;
+pub use claude::{ClaudeCatalog, ClaudeDeclaration};
 pub use verified::{DeclarationIssue, Inspection, VerifiedCatalog};
 mod rules;
 mod stream;
@@ -30,6 +32,7 @@ use crate::{AssistantPart, Conversation, Turn};
 
 #[derive(Default)]
 struct Plan {
+    claude: Option<claude::Policy>,
     declared: usize,
     compiled: usize,
     names: HashSet<String>,
@@ -47,6 +50,11 @@ struct Plan {
 pub struct ToolBridge(Option<Arc<Plan>>);
 
 impl ToolBridge {
+    /// True when the Claude business pool compiled every declaration.
+    pub fn is_claude_catalog(&self) -> bool {
+        self.0.as_ref().is_some_and(|p| p.claude.is_some())
+    }
+
     /// Resolve an exact original declaration, without accepting aliases
     /// inferred from a caller-provided namespace.
     pub fn alias(&self, client: &str) -> Option<&'static str> {
@@ -67,7 +75,16 @@ impl ToolBridge {
             "skipped":data.skipped,"restored":data.restored.load(Ordering::Relaxed),
             "failure":data.rejected.get()
         });
-        if !data.client.is_empty() {
+        if let Some(policy) = &data.claude {
+            receipt["version"] = json!(2);
+            receipt["policy"] = json!("claude_builtin_mcp");
+            receipt["mcp"] = json!(data.client.len());
+            receipt["mcp_restored"] = json!(data.client_restored.load(Ordering::Relaxed));
+            receipt["excluded"] = json!(policy.excluded.len());
+            receipt["history_only"] = json!(policy.history.len());
+            receipt["hosted"] = json!(usize::from(policy.hosted));
+            receipt["excluded_reasons"] = json!(policy.reasons);
+        } else if !data.client.is_empty() {
             receipt["custom"] = json!(data.client.len());
             if data.client.iter().any(|c| c.alias().is_some()) {
                 receipt["client_web_search"] = json!(true);
@@ -81,7 +98,9 @@ impl ToolBridge {
     /// (e.g. model policy fallback). Refuse an inconsistent tool catalog.
     pub fn apply_again(&self, conversation: &mut Conversation) -> Result<(), &'static str> {
         let Some(plan) = self.0.as_ref() else { return Ok(()) };
-        if plan.bindings.is_empty() && plan.client.is_empty() {
+        if let Some(policy) = &plan.claude {
+            policy.check_again(conversation)?;
+        } else if plan.bindings.is_empty() && plan.client.is_empty() {
             return Ok(());
         }
         if plan.compiled != conversation.tools.len() {
@@ -114,14 +133,24 @@ impl ToolBridge {
 
     fn apply(&self, conversation: &mut Conversation) {
         let Some(plan) = &self.0 else { return };
-        if !plan.bindings.is_empty() || plan.client.iter().any(|c| c.alias().is_some()) {
+        if let Some(policy) = &plan.claude {
+            conversation
+                .tools
+                .retain(|tool| !policy.excluded.contains(&tool.tool_specification.name));
+        }
+        if plan.claude.is_some()
+            || !plan.bindings.is_empty()
+            || plan.client.iter().any(|c| c.wire_alias().is_some())
+        {
             for tool in &mut conversation.tools {
                 let spec = &mut tool.tool_specification;
                 if let Some(binding) = plan.bindings.iter().find(|b| b.wire == spec.name) {
                     binding.schema(&mut spec.input_schema.json);
                     spec.name = String::from(binding.target);
-                } else if let Some(alias) = plan.client.iter().find(|c| c.wire == spec.name).and_then(|c| c.alias()) {
+                } else if let Some(alias) = plan.client.iter().find(|c| c.wire == spec.name).and_then(|c| c.wire_alias()) {
                     spec.name = alias.to_owned();
+                } else if let Some(alias) = plan.claude.as_ref().and_then(|p| p.history.get(&spec.name)) {
+                    spec.name.clone_from(alias);
                 }
             }
             for turn in &mut conversation.history {
@@ -145,8 +174,10 @@ impl ToolBridge {
             .find(|b| b.wire == call.name || b.qualified == call.name)
         else {
             if let Some(alias) = plan.client.iter().find(|c| c.wire == call.name || c.qualified == call.name)
-                .and_then(|c| c.alias()) {
+                .and_then(|c| c.wire_alias()) {
                 call.name = alias.to_owned();
+            } else if let Some(alias) = plan.claude.as_ref().and_then(|p| p.history.get(&call.name)) {
+                call.name.clone_from(alias);
             }
             return;
         };

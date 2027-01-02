@@ -1681,12 +1681,13 @@ async fn dispatch_kiro_inner(
         model_effort_alias(id)
             .map_or_else(|| id.strip_suffix("-thinking").unwrap_or(id), |(base, _)| base)
     });
-    let prefer_opus = key_policy.policy_fallback_enabled
-        && key.fallback.review_pool.is_none()
+    let business_pool = key.fallback.review_pool.is_none()
         && runtime_config.kiro_review_key_id.as_deref().map(str::trim) != Some(key.key_id.as_str())
         && !sol
         && !moderation_fallback_hop
-        && !usage_meta.kiro_classifier_request
+        && !usage_meta.kiro_classifier_request;
+    let prefer_opus = key_policy.policy_fallback_enabled
+        && business_pool
         && !authoritative_model_profile
         && managed_model.as_ref().is_none_or(|m| !m.overridden)
         && (base.starts_with("claude-opus-") || base.starts_with("claude-fable-"))
@@ -1793,8 +1794,13 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         }
     }
+    let claude_catalog = business_pool
+        && conversion.as_ref().is_ok_and(|input| {
+            !input.canonical.tools.is_empty()
+                && llm_access_core::store::kiro_review::is_claude(&input.canonical.model)
+        });
     let conversion = conversion.and_then(|mut input| {
-        if let Some(native) = &guard_deps.native_tools {
+        if let Some(native) = guard_deps.native_tools.as_ref().filter(|_| !claude_catalog) {
             native.bind(&mut input, &payload).map_err(|reason| {
                 ConversionError::InvalidRequest(format!(
                     "Kiro tool mapping changed during normalization ({reason})"
@@ -1803,7 +1809,7 @@ async fn dispatch_kiro_inner(
         }
         Ok(input)
     });
-    let conversion = match conversion {
+    let mut conversion = match conversion {
         Ok(conversion) => conversion,
         Err(err) => {
             let message = err.to_string();
@@ -1917,6 +1923,42 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         }
         usage_meta.kiro_refusal_turn = Some(turn);
+    }
+    // A local tool incompatibility must never override an admission, review
+    // or history decision. Compile before selecting an account and before
+    // hashing the context. The outer fallback still owns the original body.
+    if let Some(native) = guard_deps.native_tools.as_ref().filter(|_| claude_catalog) {
+        let policy = native.bind_claude(&mut conversion, &payload, hosted_search.is_some());
+        let decision = match &policy {
+            Ok(receipt) => receipt.clone(),
+            Err(reason) => serde_json::json!({
+                "version":1, "action":"skip", "sent":false, "reason":reason,
+                "declared":payload.tools.as_ref().map_or(0, Vec::len)
+            }),
+        };
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({"kiro_tool_policy":decision}).to_string(),
+        );
+        if policy.is_err() {
+            let message = "The Kiro Claude pool cannot represent this tool catalog without \
+                           changing its contract.";
+            let status = StatusCode::SERVICE_UNAVAILABLE;
+            record_kiro_pre_dispatch_failure_response(
+                KiroPreDispatchFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: public_path,
+                    model: Some(&effective_model),
+                    status,
+                    meta: &mut usage_meta,
+                },
+                "kiro_tool_incompatible",
+                message,
+            )
+            .await;
+            return KiroDispatchOutcome::Response(kiro_json_error(status, "api_error", message));
+        }
     }
     if routes.is_empty() {
         return no_credit_failure(

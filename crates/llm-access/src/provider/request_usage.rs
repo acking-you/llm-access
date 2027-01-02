@@ -18,11 +18,12 @@ use llm_access_core::{
 };
 use llm_access_kiro::{
     anthropic::{converter::CanonicalInput, types::MessagesRequest},
-    canonical::native_tools::{ToolBridge, VerifiedCatalog},
+    canonical::native_tools::{ClaudeCatalog, ClaudeDeclaration, ToolBridge, VerifiedCatalog},
 };
 use serde_json::{json, Value};
 
 mod handoff;
+mod tool_catalog;
 pub(super) use handoff::{
     handoff_header, handoff_headers, original_prefix, refusal_shape, remember_image_history,
     RefusalShape,
@@ -134,9 +135,70 @@ pub(super) struct NativeTools {
     functions: Option<std::collections::BTreeMap<String, String>>,
     verified: Option<VerifiedCatalog>,
     latest: parking_lot::Mutex<ToolBridge>,
+    incompatible: std::sync::OnceLock<(&'static str, Option<usize>)>,
 }
 
 impl NativeTools {
+    pub(super) fn bind_claude(
+        &self,
+        input: &mut CanonicalInput,
+        payload: &MessagesRequest,
+        hosted_search: bool,
+    ) -> Result<Value, &'static str> {
+        let tools = payload.tools.as_deref().unwrap_or_default();
+        if let Some(index) = tools.iter().position(|tool| {
+            tool.max_uses.is_some()
+                || !matches!(
+                    tool.tool_type.as_deref(),
+                    None | Some("client" | "function" | "custom")
+                )
+        }) {
+            let _ = self.incompatible.set(("declarations", Some(index + 1)));
+            return Err("declarations");
+        }
+        let declarations = tools.iter().map(|tool| ClaudeDeclaration {
+            name: self
+                .functions
+                .as_ref()
+                .and_then(|m| m.get(&tool.name))
+                .map_or(tool.name.as_str(), String::as_str),
+            qualified: &tool.name,
+            schema: json!(tool.input_schema),
+        });
+        let catalog = ClaudeCatalog {
+            family: self.family,
+            verified: self.verified.as_ref(),
+            aliases: &input.tool_name_map,
+            structured: input.structured_output_tool_name.as_deref(),
+            hosted_search,
+            choice: payload._tool_choice.as_ref(),
+            lower: llm_access_kiro::anthropic::converter::normalize_tool_input_schema,
+        };
+        let bridge = Arc::make_mut(&mut input.canonical)
+            .bind_claude_catalog_detailed(catalog, declarations)
+            .map_err(|failure| {
+                let _ = self.incompatible.set(failure);
+                failure.0
+            })?;
+        input.align_bound_tool_hints();
+        let receipt = bridge.receipt().ok_or("declarations")?;
+        *self.latest.lock() = bridge;
+        Ok(json!({
+            "version":1, "action":"compiled", "declared":receipt["declared"],
+            "builtin":receipt["mapped"], "mcp":receipt["mcp"], "hosted":receipt["hosted"],
+            "excluded":receipt["excluded"], "history_only":receipt["history_only"]
+        }))
+    }
+
+    fn remember_legacy(&self, bridge: ToolBridge) {
+        // Sol may run later in the same request. Keep the Claude plan and
+        // its live counters available to the top-level Usage finalizer.
+        let mut latest = self.latest.lock();
+        if !latest.is_claude_catalog() {
+            *latest = bridge;
+        }
+    }
+
     pub(super) fn bind(
         &self,
         input: &mut CanonicalInput,
@@ -149,7 +211,7 @@ impl NativeTools {
                 input.structured_output_tool_name.as_deref(),
             )?;
             input.align_bound_tool_hints();
-            *self.latest.lock() = bridge;
+            self.remember_legacy(bridge);
             return Ok(());
         }
         self.bind_known(input, payload);
@@ -188,13 +250,14 @@ impl NativeTools {
             input.structured_output_tool_name.as_deref(),
         );
         input.align_bound_tool_hints();
-        *self.latest.lock() = bridge;
+        self.remember_legacy(bridge);
     }
 }
 
 pub(super) struct RequestUsage {
     pub(super) recent_usage: std::sync::OnceLock<Arc<crate::usage_query::recent::RecentUsage>>,
     native_tools: std::sync::OnceLock<Arc<NativeTools>>,
+    catalog: std::sync::OnceLock<tool_catalog::Original>,
     receipts: Receipts,
     pub id: String,
     recorded: AtomicBool,
@@ -256,6 +319,7 @@ impl RequestUsage {
         let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
             native_tools: std::sync::OnceLock::new(),
+            catalog: std::sync::OnceLock::new(),
             recent_usage: Default::default(),
             receipts: Receipts::new(id.clone()),
             handoff: Arc::new(handoff::Evidence::new(id.clone(), headers)),
@@ -312,12 +376,10 @@ impl RequestUsage {
         reply: Option<&llm_access_kiro_responses::Reply>,
         verified: Option<VerifiedCatalog>,
     ) -> Option<Arc<NativeTools>> {
-        let family = self.instruction_normalization.get()?.1.harness.id;
-        if verified.is_none()
-            && !matches!(family, "claude-code" | "codex" | "opencode" | "pi" | "omp" | "dsh")
-        {
-            return None;
-        }
+        let family = self
+            .instruction_normalization
+            .get()
+            .map_or("unknown", |n| n.1.harness.id);
         Some(
             self.native_tools
                 .get_or_init(|| {
@@ -329,12 +391,13 @@ impl RequestUsage {
                             reply
                                 .function_names()
                                 .iter()
-                                .filter(|(wire, name)| wire.len() <= 128 && name.len() <= 64)
+                                .filter(|(wire, name)| wire.len() <= 512 && name.len() <= 512)
                                 .take(1024)
                                 .map(|(wire, name)| (wire.clone(), name.clone()))
                                 .collect()
                         }),
                         latest: Default::default(),
+                        incompatible: Default::default(),
                     })
                 })
                 .clone(),
@@ -373,6 +436,7 @@ impl RequestUsage {
             .unwrap_or_else(|| json!({}));
         diagnostics["client_instruction_normalization"] = json!(report);
         diagnostics["harness"] = self.harness_receipt();
+        self.add_tool_catalog(&mut diagnostics);
         if let Some(pruning) = image_pruning {
             diagnostics["kiro_image_pruning"] = json!(pruning);
         }
@@ -446,7 +510,11 @@ impl RequestUsage {
             model,
             usage_missing: true,
             credit_usage_missing: true,
-            routing_diagnostics_json: Some(json!({"harness":harness}).to_string()),
+            routing_diagnostics_json: Some({
+                let mut data = json!({"harness":harness});
+                self.add_tool_catalog(&mut data);
+                data.to_string()
+            }),
             ..Default::default()
         };
         if let Some(snapshot) = crate::usage_query::recent::RecentUsage::running(&event) {
@@ -497,17 +565,18 @@ impl RequestUsage {
                 latency_ms: Some(self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64),
                 ..Default::default()
             },
-            routing_diagnostics_json: Some(
-                json!({
+            routing_diagnostics_json: Some({
+                let mut data = json!({
                     // This timer starts at ingress. Do not shift it again by
                     // the normalization duration as for a provider-owned clock.
                     "harness": self.harness_receipt(),
                     "timing_phases_ms": {
                         "usage_admission_wait": self.admission_wait_ms.load(Ordering::Acquire),
                     },
-                })
-                .to_string(),
-            ),
+                });
+                self.add_tool_catalog(&mut data);
+                data.to_string()
+            }),
             error_message: Some(self.admission_error.get().cloned().unwrap_or_else(|| {
                 format!(
                     "Request rejected with HTTP {} before provider usage was recorded",

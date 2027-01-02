@@ -51,7 +51,7 @@ impl Declaration {
 
 /// Try only exact, reviewed operations. Different families often have
 /// identical declarations. Distinct successful rewrites are ambiguous.
-fn unique_rule(name: &str, wire: &str, schema: &Value) -> Result<Binding, &'static str> {
+pub(super) fn unique_rule(name: &str, wire: &str, schema: &Value) -> Result<Binding, &'static str> {
     let empty = serde_json::Map::new();
     let props = match schema.get("properties") {
         None if schema["type"] == "object" => &empty,
@@ -378,6 +378,18 @@ impl VerifiedCatalog {
         aliases: &HashMap<String, String>,
         structured: Option<&str>,
     ) -> Result<ToolBridge, &'static str> {
+        let plan = self.plan(conversation, aliases, structured)?;
+        let bridge = ToolBridge(Some(Arc::new(plan)));
+        bridge.apply(conversation);
+        Ok(bridge)
+    }
+
+    pub(super) fn plan(
+        &self,
+        conversation: &Conversation,
+        aliases: &HashMap<String, String>,
+        structured: Option<&str>,
+    ) -> Result<Plan, &'static str> {
         if conversation.tool_bridge.0.is_some()
             || conversation.tools.len() < self.0.len()
             || conversation.tools.len() > 1024
@@ -422,8 +434,6 @@ impl VerifiedCatalog {
         if let Some(name) = structured {
             plan.names.insert(name.to_owned());
         }
-        let bridge = ToolBridge(Some(Arc::new(plan)));
-        bridge.apply(conversation);
-        Ok(bridge)
+        Ok(plan)
     }
 }

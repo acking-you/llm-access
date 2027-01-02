@@ -74,7 +74,7 @@ impl ToolStream {
         self.bridge
             .0
             .as_ref()
-            .is_some_and(|plan| !plan.bindings.is_empty() || !plan.client.is_empty())
+            .is_some_and(|plan| plan.claude.is_some() || !plan.bindings.is_empty() || !plan.client.is_empty())
     }
 
     /// Number of waiting calls, including calls held behind an earlier one.

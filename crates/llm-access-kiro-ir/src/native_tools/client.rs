@@ -18,6 +18,7 @@ pub(super) struct ClientFunction {
     pub source: String,
     pub qualified: String,
     pub wire: String,
+    pub mcp: Option<String>,
     contract: Arc<Contract>,
 }
 
@@ -110,6 +111,7 @@ impl ClientFunction {
             source: name.to_owned(),
             qualified: qualified.to_owned(),
             wire: qualified.to_owned(),
+            mcp: None,
             contract: Arc::new(Contract {
                 fields: props.keys().cloned().collect(),
                 compiled,
@@ -119,11 +121,15 @@ impl ClientFunction {
     }
 
     pub fn alias(&self) -> Option<&'static str> {
-        (self.source == "web_search").then_some(CLIENT_SEARCH)
+        (self.mcp.is_none() && self.source == "web_search").then_some(CLIENT_SEARCH)
+    }
+
+    pub fn wire_alias(&self) -> Option<&str> {
+        self.mcp.as_deref().or_else(|| self.alias())
     }
 
     pub fn target(&self) -> &str {
-        self.alias().map_or(&self.wire, |name| name)
+        self.wire_alias().unwrap_or(&self.wire)
     }
 
     pub fn accepts(&self, input: &Value) -> bool {
@@ -135,7 +141,7 @@ impl ClientFunction {
 
     pub fn check_call(&self, name: &str, input: &Value) -> Result<bool, &'static str> {
         if self
-            .alias()
+            .wire_alias()
             .is_some_and(|reserved| reserved.eq_ignore_ascii_case(name))
         {
             return Err("history");
@@ -158,7 +164,7 @@ impl ClientFunction {
             .next()
             .ok_or("declarations")?
             .tool_specification;
-        if self.alias().is_some_and(|alias| conversation.tools.iter().any(|t|
+        if self.wire_alias().is_some_and(|alias| conversation.tools.iter().any(|t|
             t.tool_specification.name.eq_ignore_ascii_case(alias)))
             || spec.name != self.wire
             || declarations.next().is_some()

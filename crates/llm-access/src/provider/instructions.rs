@@ -18,12 +18,18 @@ pub(super) struct RequestedModel(pub String);
 /// Only constructed at authenticated Kiro ingress. A caller cannot attach
 /// proof through a header, payload, or a managed-provider handoff.
 pub(super) struct ToolCheck<'a> {
+    pub context: &'a super::request_usage::RequestUsage,
+    pub enforce: bool,
     pub names: Option<&'a std::collections::BTreeMap<String, String>>,
     pub verified: Option<VerifiedCatalog>,
 }
 
 impl ToolCheck<'_> {
     fn inspect(&mut self, value: &mut serde_json::Value, report: &mut Normalization) {
+        self.context.record_tool_catalog(value, self.names);
+        if !self.enforce {
+            return;
+        }
         let h = &mut report.harness;
         let Some(policy) = &mut h.unknown_policy else { return };
         if h.id != "unknown" || policy.availability_probe || policy.source.is_none() {
