@@ -45,6 +45,7 @@ const ReviewPoolPage = lazy(() => import("./pages/ReviewPoolPage"));
 const GrokBuildPage = lazy(() => import("./pages/GrokBuildPage"));
 const CreditsPage = lazy(() => import("./pages/CreditsPage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
+const KiroRefusalsPage = lazy(() => import("./pages/KiroRefusalsPage"));
 const ClaudeAccessPage = lazy(() => import("./pages/ClaudeAccessPage"));
 const ModerationPage = lazy(() => import("./pages/ModerationPage").then(module => ({ default: module.ModerationPage })));
 const MonitorPage = lazy(() => import("./pages/MonitorPage").then(module => ({ default: module.MonitorPage })));
@@ -83,6 +84,7 @@ type RouteId =
   | "kiro-runtime"
   | "kiro-accounts"
   | "claude-access"
+  | "kiro-refusals"
   | "kiro-credits"
   | "grok-build"
   | "kiro-chat"
@@ -119,6 +121,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
   { id: "kiro-credits", path: "/console/kiro/credits", label: "积分看板", description: "账号余额、Claude 权限与每日 Key 消耗", icon: Coins, group: "Kiro" },
   { id: "kiro-chat", path: "/console/kiro/chat", label: "模型对话", description: "选择 Kiro Key 和模型，发送对话", icon: MessagesSquare, group: "Kiro" },
+  { id: "kiro-refusals", path: "/console/kiro/refusals", label: "拒答与冷却", description: "账号冷却、历史保护和拒答样本", icon: ShieldHalf, group: "Kiro" },
   { id: "claude-access", path: "/console/kiro/claude-access", label: "账号看板", description: "Claude 权限、登录方式与最近请求", icon: Grid2X2, group: "Kiro" },
   { id: "kiro-accounts", path: "/console/kiro/accounts", label: "账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
   { id: "kiro-status", path: "/console/kiro/health", label: "账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
@@ -239,7 +242,7 @@ export function ConsoleApp() {
     };
   }, [sidebarOpen]);
 
-  const dailyDashboard = route === "grok-build" || route === "claude-access" || route === "kiro-credits" || route === "kiro-chat";
+  const dailyDashboard = route === "grok-build" || route === "claude-access" || route === "kiro-refusals" || route === "kiro-credits" || route === "kiro-chat";
   useEffect(() => {
     let cancelled = false;
     const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
@@ -510,6 +513,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "model-mappings": return <ModelMappingsPage />;
     case "review-pool": return <ReviewPoolPage />;
     case "grok-build": return <GrokBuildPage />;
+    case "kiro-refusals": return <KiroRefusalsPage />;
     case "kiro-credits": return <CreditsPage />;
     case "kiro-chat": return <ChatPage />;
     case "claude-access": return <ClaudeAccessPage />;

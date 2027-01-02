@@ -1161,6 +1161,17 @@ fn static_kiro_route_store() -> Arc<dyn ProviderRouteStore> {
     })
 }
 
+// Exercise the opt-out behavior without mutating process-wide environment.
+fn legacy_refusal_state(
+    store: Arc<RecordingControlStore>,
+    routes: Arc<dyn ProviderRouteStore>,
+) -> super::ProviderState {
+    let mut state = super::ProviderState::new(store, routes);
+    state.kiro_request_scheduler =
+        llm_access_kiro::scheduler::KiroRequestScheduler::with_protection(3, 60, false);
+    state
+}
+
 fn policy_fallback_kiro_route_store() -> Arc<dyn ProviderRouteStore> {
     policy_fallback_kiro_route_store_for_model("claude-opus-4-6")
 }
@@ -5908,7 +5919,7 @@ async fn kiro_non_stream_refusal_leaves_the_same_session_usable() {
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), static_kiro_route_store());
     state.set_moderation_gate(gate);
     let session_id = "664c69e8-0b82-4ea4-abf2-3bc91f394689";
     let request = || {
@@ -5974,7 +5985,7 @@ async fn kiro_policy_fallback_is_not_prepared_before_primary_success() {
     std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
 
     let store = Arc::new(RecordingControlStore::default());
-    let state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     let response = super::provider_entry(
         state,
         Request::builder()
@@ -6045,7 +6056,7 @@ async fn kiro_policy_fallback_preserves_requested_effort_after_refusal() {
         std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
 
         let store = Arc::new(RecordingControlStore::default());
-        let state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+        let state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
         let response = super::provider_entry(
             state,
             Request::builder()
@@ -6126,7 +6137,7 @@ async fn kiro_policy_fallback_prepare_failure_is_recorded() {
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
 
     let store = Arc::new(RecordingControlStore::default());
-    let mut state = super::ProviderState::new(
+    let mut state = legacy_refusal_state(
         store.clone(),
         policy_fallback_kiro_route_store_for_model("disabled-fallback"),
     );
@@ -6232,7 +6243,7 @@ async fn kiro_policy_fallback_cannot_negotiate_above_key_effort_ceiling() {
         reasoning_mode: llm_access_core::store::KeyReasoningMode::Cap,
         ..Default::default()
     });
-    let state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     let response = super::provider_entry(
         state,
         Request::builder()
@@ -6283,7 +6294,7 @@ async fn kiro_stream_policy_fallback_prepare_failure_returns_bad_gateway() {
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
 
     let store = Arc::new(RecordingControlStore::default());
-    let mut state = super::ProviderState::new(
+    let mut state = legacy_refusal_state(
         store.clone(),
         policy_fallback_kiro_route_store_for_model("disabled-fallback"),
     );
@@ -6371,7 +6382,7 @@ async fn kiro_non_stream_policy_refusal_falls_back_to_configured_model() {
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     state.set_moderation_gate(gate);
     let response = super::provider_entry(
         state,
@@ -6471,7 +6482,7 @@ async fn kiro_policy_fallback_preserves_local_rpm_limit_and_bedrock_error_brandi
     let route_store: Arc<dyn ProviderRouteStore> = Arc::new(StaticRouteStore {
         kiro_route: route,
     });
-    let mut state = super::ProviderState::new(store.clone(), route_store);
+    let mut state = legacy_refusal_state(store.clone(), route_store);
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
     state.set_moderation_gate(gate);
@@ -6547,7 +6558,7 @@ async fn kiro_policy_fallback_refusal_records_bounded_switches_without_banning()
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     state.set_moderation_gate(gate);
     let response = super::provider_entry(
         state,
@@ -6628,7 +6639,7 @@ async fn kiro_policy_fallback_uses_same_account_before_other_providers_for_same_
             std::env::set_var("KIRO_UPSTREAM_BASE_URL", &base);
             std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &base);
             let store = Arc::new(RecordingControlStore::default());
-            let state = super::ProviderState::new(
+            let state = legacy_refusal_state(
                 store.clone(),
                 policy_fallback_kiro_route_store_for_model(configured),
             );
@@ -6750,7 +6761,7 @@ async fn kiro_stream_policy_fallback_preserves_client_tool_results() {
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     state.set_moderation_gate(gate);
     let response = super::provider_entry(
         state,
@@ -6840,7 +6851,7 @@ async fn kiro_non_stream_policy_fallback_survives_exhausted_same_account_retry_b
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     state.set_moderation_gate(gate);
     let response = super::provider_entry(
         state,
@@ -6934,7 +6945,7 @@ async fn kiro_stream_policy_fallback_survives_exhausted_same_account_retry_budge
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
-    let mut state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
     state.set_moderation_gate(gate);
     let response = super::provider_entry(
         state,
@@ -11341,7 +11352,7 @@ async fn kiro_budget_compaction_reapplies_to_policy_fallback_and_records_both_at
             ]
         });
         let response = super::provider_entry(
-            super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store()),
+            legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store()),
             Request::builder()
                 .method("POST")
                 .uri("/api/kiro-gateway/v1/messages")

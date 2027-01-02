@@ -651,6 +651,24 @@ pub(super) async fn stream_kiro_turn(
             },
         };
 
+        // The prelude can be dropped without its response ever being polled.
+        // Publish the hold before handing the stream to the relay.
+        if ctx.kiro_request_scheduler.refusals.enabled {
+            for event in &response.prefetched {
+                if let Event::Metadata(metadata) = event {
+                    super::kiro_policy::protection::observe(
+                        &ctx.kiro_request_scheduler.refusals,
+                        &mut ctx.usage_meta,
+                        &ctx.route,
+                        &ctx.model,
+                        metadata,
+                        false,
+                        Some(&ctx.client_request_body),
+                    )
+                    .await;
+                }
+            }
+        }
         if let Some(plan) = ctx.policy_fallback.as_mut().filter(|_| {
             !response
                 .prefetched
@@ -1046,6 +1064,8 @@ pub(super) async fn stream_kiro_turn(
                     stall_warned = false;
                     if let Event::Metadata(metadata) = &event {
                         capture_kiro_refusal(&mut guard.usage_meta, metadata, &guard.model, output_committed);
+                        super::kiro_policy::protection::observe(&kiro_request_scheduler.refusals,
+                            &mut guard.usage_meta,&guard.route,&guard.model,metadata,output_committed,Some(&client_request_body)).await;
                     }
                     let translated = guard.stream_ctx.process_kiro_event(&event);
                     if guard.stream_ctx.upstream_failure().is_some() {
@@ -2015,6 +2035,8 @@ pub(super) async fn non_stream_kiro_turn(
         for event in &events {
             if let Event::Metadata(metadata) = event {
                 capture_kiro_refusal(&mut usage_meta, metadata, &ctx.model, false);
+                super::kiro_policy::protection::observe(&ctx.kiro_request_scheduler.refusals,
+                    &mut usage_meta,&ctx.route,&ctx.model,metadata,false,Some(&ctx.client_request_body)).await;
                 refusal = refusal.or_else(|| metadata.refusal());
             }
         }

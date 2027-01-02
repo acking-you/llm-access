@@ -409,6 +409,7 @@ fn router_with_global_limiter(
             "/admin/llm-access/model-prices",
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
+        .route("/admin/kiro-gateway/refusals", get(admin::kiro_refusals))
         .route("/admin/kiro-gateway/claude-access", get(admin::list_claude_access))
         .route("/admin/kiro-gateway/security-brief", get(admin::kiro_security_brief))
         .route("/admin/kiro-gateway/credit-overview", get(admin::kiro_credit_overview))
@@ -744,6 +745,10 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     .await?;
     let (app, kiro_cache_simulator, session_persistence, provider_state) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
+    provider_state
+        .refusal_book()
+        .open(config.storage.usage_journal_dir.clone())
+        .await?;
     provider::claude_access::handover::restore(
         &provider_state,
         service_runtime.admin_kiro_account_store().as_ref(),

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ExternalLink, ShieldCheck } from "lucide-react";
 import { liftgateDecision } from "./liftgate";
 import { UsageContextCompaction } from "./UsageContextCompaction";
+import { UsageRefusal } from "./UsageRefusal";
 import { UsageRecovery } from "./UsageRecovery";
 import { familyLabel, sourceLabel } from "./model-families";
 import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
@@ -109,6 +110,7 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   const graph = asObject(diagnostics.fallback_graph);
   const mapping = handoff?.mapping;
   return <>
+    <UsageRefusal diagnostics={diagnostics} />
     <ModelSwitches diagnostics={diagnostics} />
     {balance && <section className="usage-liftgate-review lg-rc" aria-label="Grok 账号余额">
       <div className="lg-rc-head"><Pill tone="warning">{balance.label}</Pill><span>{balance.detail}</span></div>

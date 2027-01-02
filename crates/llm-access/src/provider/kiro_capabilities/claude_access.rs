@@ -278,6 +278,7 @@ pub(crate) struct Row {
     rpm: RpmLoadSnapshot,
     rpm_limit: u64,
     account_cooldown_ms: u64,
+    refusal_hold: Option<llm_access_kiro::scheduler::refusals::Hold>,
     proxy_cooldown_ms: u64,
     pacing_ms: u64,
     last_metered: Option<AdminLatestAccountUsage>,
@@ -371,6 +372,7 @@ pub(crate) fn rows(
                 last_claude_denial: evidence.denial,
                 last_request: upstream_protocol::latest(&account.name),
                 last_metered: history.remove(&account.name),
+                refusal_hold: scheduler.refusals.account(identity(&account)),
                 account_cooldown_ms: scheduler
                     .cooldown_for_account(identity(&account))
                     .map_or(0, |c| millis(c.remaining)),

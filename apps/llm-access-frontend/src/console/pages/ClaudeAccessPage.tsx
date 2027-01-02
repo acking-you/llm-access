@@ -32,6 +32,9 @@ function ScanResult({ progress, running, dismiss }: { progress: Progress; runnin
 }
 
 function Recent({ row, now }: { row: AccountView; now: number }) {
+  const hold = row.refusal_hold;
+  if (hold && hold.until_ms > now) return <><span className="ka-failed">拒答冷却 · 还剩 {Math.ceil((hold.until_ms - now) / 60000)} 分钟</span>
+    <small>{formatTime(hold.until_ms)} 到期</small></>;
   const req = row.last_request;
   if (!req) return row.last_metered ? <>
     <span title={formatTime(row.last_metered.last_used_at_ms)}>{ago(row.last_metered.last_used_at_ms, now)} · 计量</span>
@@ -111,6 +114,7 @@ export default function ClaudeAccessPage() {
     <PageHeader eyebrow="KIRO · ACCOUNTS" title="账号看板"
       description="查看全量账号的 Claude 权限、登录方式和最近请求。"
       actions={<>
+        <a href="/console/kiro/refusals" className="ghost">拒答与冷却</a>
         <a href="/console/kiro/credits" className="ghost" style={{display:"inline-flex",alignItems:"center",gap:6}}><Coins size={14}/>积分看板</a>
         <button disabled={!!busy} title="读取最新记录，不向上游发起核验" onClick={() => void read()}>
           <RefreshCw size={14} className={busy === "read" ? "spin" : ""} />读取最新记录</button>

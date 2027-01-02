@@ -168,6 +168,9 @@ impl<'a> DecisionClient<'a> {
             .clone_from(&parent.request_headers_json);
         seed.request_activity.clone_from(&parent.request_activity);
         seed.activity_key_id.clone_from(&parent.activity_key_id);
+        if let Some(scheduler) = parent.kiro_level_retries.scheduler.get() {
+            seed.kiro_level_retries.track_quota(scheduler);
+        }
         Self {
             route,
             route_store,
@@ -517,6 +520,14 @@ async fn call_attempt<P: DecisionPolicy>(
                         }
                     },
                     Event::Metadata(metadata) => {
+                        if metadata.refusal().is_some() && failure != Some(DecisionError::Refused) {
+                            if let Some(scheduler)=call_meta.kiro_level_retries.scheduler.get().cloned().filter(|s| s.refusals.enabled) {
+                                failure=Some(DecisionError::Refused);
+                                entry.cooldown_ms=Some(3_600_000);
+                                super::kiro_policy::protection::observe(&scheduler.refusals,&mut call_meta,
+                                    client.route,client.target.model(),&metadata,false,None).await;
+                            }
+                        }
                         if let Some(mut tokens) =
                             metadata.token_usage.filter(|usage| usage.observed())
                         {

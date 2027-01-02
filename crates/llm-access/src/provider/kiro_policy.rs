@@ -2,6 +2,7 @@
 //! gate.
 
 pub(super) mod alternates;
+pub(super) mod protection;
 
 use std::{collections::HashSet, sync::Arc};
 

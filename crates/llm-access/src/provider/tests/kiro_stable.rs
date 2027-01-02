@@ -60,7 +60,7 @@ async fn responses_refusal_rotates_only_eligible_same_account_models_before_comm
         super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let store = Arc::new(RecordingControlStore::default());
         let state =
-            super::super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+            legacy_refusal_state(store.clone(), policy_fallback_kiro_route_store());
         let request = Request::builder()
             .method("POST")
             .uri("/api/kiro-gateway/v1/messages")
@@ -935,7 +935,7 @@ async fn responses_refusal_preserves_diagnostics_and_the_next_turn() {
     let store = Arc::new(RecordingControlStore::default());
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation");
-    let mut state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let mut state = legacy_refusal_state(store.clone(), static_kiro_route_store());
     state.set_moderation_gate(gate);
     let registry = crate::kiro_models::KiroModelRegistry::new(Vec::new(), vec![
         crate::kiro_models::KiroUpstreamModel {

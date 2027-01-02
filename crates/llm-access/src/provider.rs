@@ -203,6 +203,7 @@ struct ProviderUsageMetadata {
     activity_key_id: Option<String>,
     kiro_safeguard_usage: Vec<kiro_safeguards::ReviewUsage>,
     kiro_safeguard_synthetic_usage: Option<kiro_safeguards::SyntheticUsage>,
+    kiro_refusal_turn: Option<Arc<kiro_policy::protection::Turn>>,
     kiro_classifier_request: bool,
     kiro_model_fallback_header: Option<String>,
     kiro_upstream_request_id: Option<String>,

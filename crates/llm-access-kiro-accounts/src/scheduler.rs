@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod refusals;
 mod sessions;
 
 use parking_lot::Mutex;
@@ -61,6 +62,7 @@ pub struct KiroRequestScheduler {
     notify: Arc<Notify>,
     selection: Arc<Mutex<()>>,
     sessions: Arc<Mutex<sessions::Pool>>,
+    pub refusals: Arc<refusals::Book>,
 }
 
 /// RAII guard representing one in-flight request slot for a specific account.
@@ -85,7 +87,13 @@ impl KiroRequestScheduler {
 
     /// Limits are shared by every key that routes to one upstream identity.
     pub fn with_sessions(limit: usize, idle_seconds: u64) -> Arc<Self> {
+        Self::with_protection(limit, idle_seconds, true)
+    }
+
+    /// Sites may opt out to keep the legacy same-account model switch.
+    pub fn with_protection(limit: usize, idle_seconds: u64, enabled: bool) -> Arc<Self> {
         Arc::new(Self {
+            refusals: Arc::new(refusals::Book::new(enabled)),
             sessions: Arc::new(Mutex::new(sessions::Pool::new(limit, idle_seconds))),
             states: Arc::new(Mutex::new(HashMap::new())),
             exhausted_at: Default::default(),
@@ -179,6 +187,11 @@ impl KiroRequestScheduler {
             max_concurrency,
             min_start_interval_ms,
         };
+        // Even auxiliary or preselected routes must respect an intervening
+        // content refusal. Do not reserve a session on a rejected identity.
+        if let Some(hold) = self.refusals.account(account_name) {
+            return Err(throttle("refusal_cooldown", Some(hold.remaining())));
+        }
         let busy = if in_flight >= max_concurrency {
             Some(throttle("local_concurrency_limit", None))
         } else if now < next {
@@ -267,7 +280,7 @@ impl KiroRequestScheduler {
     pub fn cooldown_for_account(&self, account_name: &str) -> Option<AccountCooldown> {
         let now = Instant::now();
         let mut cooldowns = self.cooldowns.lock();
-        match cooldowns.get(account_name).cloned() {
+        let regular = match cooldowns.get(account_name).cloned() {
             Some(entry) if entry.until > now => Some(AccountCooldown {
                 remaining: entry.until.saturating_duration_since(now),
                 reason: entry.reason,
@@ -277,7 +290,19 @@ impl KiroRequestScheduler {
                 None
             },
             None => None,
-        }
+        };
+        drop(cooldowns);
+        let refusal = self
+            .refusals
+            .account(account_name)
+            .map(|hold| AccountCooldown {
+                remaining: hold.remaining(),
+                reason: "kiro_refusal_cooldown".to_owned(),
+            });
+        regular
+            .into_iter()
+            .chain(refusal)
+            .max_by_key(|entry| entry.remaining)
     }
 
     /// Record an upstream-imposed cooldown for `account_name` so it is skipped
@@ -314,6 +339,7 @@ impl KiroRequestScheduler {
         cooldowns
             .values()
             .map(|entry| entry.until.saturating_duration_since(now))
+            .chain(self.refusals.shortest())
             .min()
     }
 

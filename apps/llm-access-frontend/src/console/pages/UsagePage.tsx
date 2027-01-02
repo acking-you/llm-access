@@ -34,6 +34,7 @@ import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
 import { kiroSwitchPlan, nativeCatalogDecision, originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
 import { UsageAccountAttempts } from "../UsageAccountAttempts";
+import { refusalBadge } from "../kiro-refusals";
 import { UsageModelDecision, UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import "./usage.css";
@@ -985,6 +986,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     label: "Kiro 池内换型号", tone: "info",
     title: `${catalog.requested} → ${catalog.selected} · ${catalog.cause} · ${catalog.accounts} 个账号支持替代型号`,
   });
+  const refusal = refusalBadge(row);
+  if (refusal) badges.push({label: refusal, tone: "warning", title: "Kiro 回执和后续调度见请求详情"});
   const fallback = kiroSwitchPlan(diagnostics);
   if (boolValue(fallback.triggered) || text(fallback.result, "") !== "") {
     const source = text(fallback.source_model, "?");

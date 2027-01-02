@@ -181,6 +181,8 @@ export const gatewayApi = {
       await readChat(response, receive);
     });
   },
+  kiroRefusals: (signal: AbortSignal) => request<import("./kiro-refusals").RefusalPage>(
+    "/admin/kiro-gateway/refusals", { signal }),
   kiroSecurityBrief: (query: SecurityQuery, signal: AbortSignal) => request<SecurityBrief>(
     "/admin/kiro-gateway/security-brief" + queryString({ ...query, limit: 12 }), { signal }),
   claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(

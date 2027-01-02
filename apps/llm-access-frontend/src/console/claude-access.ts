@@ -52,6 +52,7 @@ type AccountRow = {
   sessions?: { occupied: number; running: number; limit: number; idle_seconds: number };
   rpm: { started: number; pending: number; retry_after_ms: number };
   rpm_limit: number;
+  refusal_hold?: import("./kiro-refusals").RefusalHold | null;
   account_cooldown_ms: number;
   proxy_cooldown_ms: number;
   pacing_ms: number;

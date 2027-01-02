@@ -557,22 +557,23 @@ async fn kiro_refusal_after_emitted_output_terminates_that_stream() {
 }
 
 #[tokio::test]
-async fn kiro_tool_continuation_refusal_stays_in_the_native_pool() {
+async fn kiro_paired_tool_refusal_cools_once_and_reaches_external_fallback() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for stream in [false, true] {
         let (status, body, calls, count, events) =
             exercise(Fault::RefusalAfterToolResult, true, stream).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(count, 1);
-        assert!(calls.is_empty());
-        assert!(body.contains(r#""stop_reason":"refusal""#), "{body}");
-        assert_eq!(events[0].status_code, 403);
-        let attempts = request_attempts(&events[0]);
-        assert_eq!(attempts.len(), 1);
-        if stream {
-            assert_eq!(attempts[0]["credit_usage"], "0.25");
-            assert_eq!(attempts[0]["output_tokens"], 2);
-        }
+        assert_eq!(calls.len(),2);
+        assert_eq!(events[0].status_code,200);
+        let attempts=request_attempts(&events[0]);
+        assert_eq!(attempts.len(),3);
+        let guard=&attempts[0]["routing_diagnostics_json"]["kiro_refusal_guard"];
+        assert_eq!(guard["action"],"account_cooldown");
+        assert_eq!(guard["sample"]["tool_results"],1);
+        assert_eq!(guard["window_ms"],3_600_000);
+        assert_eq!(attempts[0]["status_code"],403);
+        assert!(attempts[1]["routing_diagnostics_json"].get("kiro_refusal_guard").is_none());
     }
 }
 

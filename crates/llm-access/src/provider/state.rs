@@ -63,6 +63,10 @@ impl ProviderState {
     }
 
 
+    pub(crate) fn refusal_book(&self) -> &Arc<llm_access_kiro::scheduler::refusals::Book> {
+        &self.kiro_request_scheduler.refusals
+    }
+
     pub(crate) fn session_affinity(&self) -> Arc<KiroSessionAffinity> {
         Arc::clone(&self.kiro_session_affinity)
     }
@@ -176,7 +180,7 @@ impl ProviderState {
             )),
             gc_wheel,
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
-            kiro_request_scheduler: KiroRequestScheduler::with_sessions(
+            kiro_request_scheduler: KiroRequestScheduler::with_protection(
                 std::env::var("LLM_ACCESS_KIRO_SESSIONS_PER_ACCOUNT")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -185,6 +189,7 @@ impl ProviderState {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(KiroRequestScheduler::DEFAULT_SESSION_IDLE_SECONDS),
+                std::env::var_os("LLM_ACCESS_KIRO_REFUSAL_PROTECTION").is_none_or(|v| v!="0"),
             ),
             kiro_session_affinity: Arc::new(KiroSessionAffinity::from_env()),
             kiro_latency_ranker,

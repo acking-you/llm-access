@@ -350,6 +350,20 @@ pub(crate) async fn kiro_credit_overview(
     ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(view)).into_response()
 }
 
+/// Bounded private projection. Only the linked Usage detail contains a text
+/// sample.
+pub(crate) async fn kiro_refusals(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match state.provider_state.refusal_book().page().await {
+        Ok(page) => {
+            ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
+        },
+        Err(_) => internal_error("Failed to read Kiro refusal samples").into_response(),
+    }
+}
+
 /// Read all account states, independent of review keys and routing eligibility.
 /// Page projection never resolves credentials or makes an upstream request.
 pub(crate) async fn list_claude_access(

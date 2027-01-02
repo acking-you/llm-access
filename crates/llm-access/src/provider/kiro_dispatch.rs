@@ -23,9 +23,8 @@ use llm_access_core::{
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            current_user_message_range, decimal_claude_alias, lower_kiro_request, map_model,
-            model_effort_alias, validate_messages_request, ConversionError, KiroRequestProfile,
-            NormalizedRequest,
+            decimal_claude_alias, lower_kiro_request, map_model, model_effort_alias,
+            validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{CountTokensRequest, MessagesRequest, SystemMessage},
@@ -126,7 +125,7 @@ const KIRO_LEVEL_RETRY_LIMIT: u64 = 9;
 
 #[derive(Debug, Default)]
 pub(super) struct KiroLevelRetries {
-    scheduler: std::sync::OnceLock<Arc<KiroRequestScheduler>>,
+    pub(super) scheduler: std::sync::OnceLock<Arc<KiroRequestScheduler>>,
     credit_floor_burst: std::sync::OnceLock<Arc<super::kiro_credit_floor_burst::BurstRequest>>,
     used: AtomicU64,
     accounts_attempted: AtomicU64,
@@ -1858,6 +1857,64 @@ async fn dispatch_kiro_inner(
     if let Some(diagnostics) = &thinking_guard_diagnostics {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
+    let can_use_external_refusal_fallback =
+        super::kiro_policy::protection::transferable(&thinking_guard_payload);
+    if kiro_request_scheduler.refusals.enabled {
+        let eligible = can_use_external_refusal_fallback
+            && automatic
+                .as_ref()
+                .is_some_and(|request| request.next_layer_available);
+        let Ok((turn, held)) = super::kiro_policy::protection::Turn::prepare(
+            &kiro_request_scheduler.refusals,
+            &key,
+            &resolved_session,
+            &thinking_guard_payload,
+            eligible,
+        ) else {
+            return KiroDispatchOutcome::Response(kiro_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "Could not validate Kiro conversation history",
+            ));
+        };
+        if let Some(hold) = held {
+            let attempt = automatic.as_ref().filter(|_| eligible).map(|request| {
+                super::kiro_policy::KiroRefusalAttempt {
+                    id: request.planned_ids.lock()[request.chain.attempt].clone(),
+                    attempts: request.kiro_refusals.clone(),
+                }
+            });
+            merge_routing_diagnostics_json(
+                &mut usage_meta,
+                &serde_json::json!({"kiro_refusal_guard":{
+                    "action":"history_skip","prior":hold,"sent":false,"fallback_eligible":eligible
+                }})
+                .to_string(),
+            );
+            super::kiro_policy::mark_kiro_turn_refused(&mut usage_meta, attempt.as_ref());
+            let message = "Kiro previously refused this history. Revise the request or start a \
+                           new conversation.";
+            record_kiro_pre_dispatch_failure_response(
+                KiroPreDispatchFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: public_path,
+                    model: Some(&effective_model),
+                    status: StatusCode::FORBIDDEN,
+                    meta: &mut usage_meta,
+                },
+                "kiro_refusal_history_held",
+                message,
+            )
+            .await;
+            let mut response = kiro_json_error(StatusCode::FORBIDDEN, "permission_error", message);
+            response
+                .extensions_mut()
+                .insert(super::kiro_policy::KiroTurnRefused);
+            return KiroDispatchOutcome::Response(response);
+        }
+        usage_meta.kiro_refusal_turn = Some(turn);
+    }
     if routes.is_empty() {
         return no_credit_failure(
             control_store.as_ref(),
@@ -1880,19 +1937,9 @@ async fn dispatch_kiro_inner(
         })
         .await;
     }
-    let can_use_external_refusal_fallback = current_user_message_range(&payload.messages)
-        .is_ok_and(|range| {
-            payload.messages[range].iter().all(|message| {
-                message
-                    .content
-                    .as_array()
-                    .is_none_or(|blocks| !blocks.iter().any(|block| block["type"] == "tool_result"))
-            })
-        });
-    // The native model switch stays on the same account and conversation. It
-    // consumes the caller's completed tool results as input to the next model.
-    // The relay still stops fallback after downstream output or hosted tools.
-    let policy_fallback = (!sol && routes[0].policy_fallback_enabled)
+    // An authoritative refusal closes this native identity immediately.
+    // The authorized external chain consumes paired client results as data.
+    let policy_fallback = (!kiro_request_scheduler.refusals.enabled && !sol && routes[0].policy_fallback_enabled)
         .then(|| KiroPolicyFallbackPlan {
             tried: Vec::new(),
             tool_bridge: conversion.canonical.tool_bridge.clone(),
@@ -4298,6 +4345,30 @@ fn check_dispatch_credit(
     route: &ProviderKiroRoute,
     meta: &ProviderUsageMetadata,
 ) -> Result<(), KiroRouteFailure> {
+    if let Some(scheduler) = meta.kiro_level_retries.scheduler.get() {
+        if meta
+            .kiro_refusal_turn
+            .as_ref()
+            .is_some_and(|turn| turn.active(&scheduler.refusals))
+        {
+            return Err(KiroRouteFailure::synthetic(
+                StatusCode::FORBIDDEN,
+                "Kiro previously refused this history".into(),
+                KiroRouteFailureKind::Fatal,
+            ));
+        }
+        if scheduler
+            .refusals
+            .account(&route.routing_identity)
+            .is_some()
+        {
+            return Err(KiroRouteFailure::synthetic(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Kiro account is in temporary cooldown".into(),
+                KiroRouteFailureKind::RetryNext,
+            ));
+        }
+    }
     let allowed = match meta.kiro_level_retries.scheduler.get() {
         Some(scheduler) => super::route_selection::credit_available(route, scheduler),
         None => route.credit_allows_dispatch(),
