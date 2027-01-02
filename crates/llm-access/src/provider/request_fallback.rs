@@ -37,6 +37,7 @@ mod graph_plan;
 mod sol;
 use graph_plan::Segment;
 pub(super) mod kiro;
+mod tool_prelude;
 mod usage;
 
 #[derive(Clone)]
@@ -427,6 +428,7 @@ async fn dispatch_proxy(
         planned_ids: planned_ids.clone(),
         observed_notify: tokio::sync::Notify::new(),
         relay_failure: Mutex::new(HashMap::new()),
+        summary_windows: Mutex::default(),
         progress: progress.clone(),
         events: Mutex::new(BTreeMap::new()),
         outcome: Mutex::new(usage::Outcome::default()),
@@ -845,9 +847,21 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let mut chunks = body.into_data_stream();
             let mut attempt = super::fallback_stream::Attempt::default();
             let mut first_output_timed_out = false;
+            let mut summary = tool_prelude::Window::new(&pending);
             let failure = loop {
+                let summary_deadline = summary.deadline();
                 let item = tokio::select! {
                     biased;
+                    () = async {
+                        if let Some(deadline) = summary_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if summary_deadline.is_some() => {
+                        for event in summary.flush(&pending, "deadline") {
+                            yield Ok(super::fallback_stream::encode_event(event));
+                        }
+                        continue;
+                    }
                     () = async {
                         if let Some(deadline) = first_output_deadline {
                             tokio::time::sleep_until(deadline).await;
@@ -879,20 +893,27 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                     prelude_keepalive_sent = true;
                     yield Ok(Bytes::from_static(b": keep-alive\n\n"));
                 }
-                for event in events {
+                for event in summary.stage(&pending, events) {
                     yield Ok(super::fallback_stream::encode_event(event));
                 }
                 if let Some(failure) = failure { break failure; }
                 if attempt.completed() && pending.segment.is_native() { return; }
             };
             if failure.0 == 499 { return; }
-            if attempt.committed() {
+            let discarded = summary.discard_failure(&pending, &failure);
+            if !discarded {
+                for event in summary.flush(&pending, "error") {
+                    yield Ok(super::fallback_stream::encode_event(event));
+                }
+            }
+            if attempt.committed() && !discarded {
                 // Do not wait for asynchronous Usage finalization before returning
                 // the failure, and release the upstream/lease before yielding it.
                 pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
                 pending.journal.relay_failure.lock().insert(pending.current_id(), RelayFailure {
                     status: failure.0,
                     message: failure.1.clone(),
+                    committed: true,
                     first_output_timed_out: false,
                 });
                 drop(chunks);
@@ -917,10 +938,11 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 status: failure.0,
                 message: failure.1.clone(),
                 first_output_timed_out,
+                committed: false,
             });
             let continue_stream = pending.key.fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
-            let retry_primary = pending.segment.is_native() && !matches!(pending.segment,Segment::PreferredSol) && continue_stream
+            let retry_primary = !discarded && pending.segment.is_native() && !matches!(pending.segment,Segment::PreferredSol) && continue_stream
                 && !first_output_timed_out
                 && first_output_deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
                 && !pending.upstream_refusal()
@@ -1006,6 +1028,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
 }
 
 struct RelayFailure {
+    committed: bool,
     status: u16,
     message: String,
     first_output_timed_out: bool,
@@ -1026,6 +1049,7 @@ struct ChainStore {
     planned_ids: Arc<Mutex<Vec<String>>>,
     observed_notify: tokio::sync::Notify,
     relay_failure: Mutex<HashMap<String, RelayFailure>>,
+    summary_windows: Mutex<HashMap<String, Value>>,
     progress: Arc<Mutex<usize>>,
     events: Mutex<BTreeMap<usize, UsageEvent>>,
     outcome: Mutex<usage::Outcome>,
@@ -1070,12 +1094,12 @@ impl llm_access_core::store::native::ControlStore for ChainStore {
         if diagnostics["kiro_key_route"]["mode"] != "model_chain" {
             if let Some(failure) = self.relay_failure.lock().get(&event.event_id) {
                 let status = failure.status;
-                let account_retryable = !failure.first_output_timed_out
+                let account_retryable = !failure.committed && !failure.first_output_timed_out
                     && stream_account_retryable(status, &failure.message);
                 diagnostics["stream_retry"] = json!({
                     "status_code":status,
                     "account_retryable":account_retryable,
-                    "scope": if account_retryable { "account" } else { "next_layer" },
+                    "scope": if failure.committed { "committed" } else if account_retryable { "account" } else { "next_layer" },
                 });
                 let timeout_placeholder =
                     failure.first_output_timed_out && diagnostics["chain_synthetic"] == true;

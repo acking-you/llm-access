@@ -20,6 +20,7 @@ fn compile(
     c.bind_claude_catalog(
         ClaudeCatalog {
             family: "claude-code",
+            deferred_placeholder: false,
             verified: None,
             aliases: &HashMap::new(),
             structured: None,

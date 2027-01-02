@@ -134,11 +134,16 @@ pub(super) struct NativeTools {
     family: &'static str,
     functions: Option<std::collections::BTreeMap<String, String>>,
     verified: Option<VerifiedCatalog>,
+    deferred_placeholder: bool,
     latest: parking_lot::Mutex<ToolBridge>,
     incompatible: std::sync::OnceLock<(&'static str, Option<usize>)>,
 }
 
 impl NativeTools {
+    pub(super) fn claude_tools_active(&self) -> bool {
+        self.latest.lock().has_claude_client_tools()
+    }
+
     pub(super) fn bind_claude(
         &self,
         input: &mut CanonicalInput,
@@ -167,6 +172,7 @@ impl NativeTools {
         });
         let catalog = ClaudeCatalog {
             family: self.family,
+            deferred_placeholder: self.deferred_placeholder,
             verified: self.verified.as_ref(),
             aliases: &input.tool_name_map,
             structured: input.structured_output_tool_name.as_deref(),
@@ -387,6 +393,7 @@ impl RequestUsage {
                     Arc::new(NativeTools {
                         verified,
                         family,
+                        deferred_placeholder: self.catalog.get().is_some_and(|c| c.deferred_placeholder),
                         functions: reply.map(|reply| {
                             reply
                                 .function_names()

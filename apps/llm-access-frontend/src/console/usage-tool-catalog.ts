@@ -1,7 +1,7 @@
 import type { JsonObject } from "./model";
 
 const actions = new Map([
-  ["builtin", "内置映射"], ["mcp", "客户端 MCP"], ["panel", "移除界面开关"],
+  ["builtin", "内置映射"], ["mcp", "MCP 兼容映射"], ["deferred_placeholder", "移除延迟加载占位项"], ["panel", "移除界面开关"],
   ["duplicate_search", "移除重复发现入口"], ["hosted", "托管搜索"], ["client", "客户端自定义"],
   ["invalid", "校验失败"], ["uncompiled", "未确认转换"], ["historical", "历史名称"],
 ]);
@@ -26,8 +26,11 @@ function row(position: number, raw: unknown, status: unknown, rawTarget: unknown
   const action = typeof status === "string" && actions.has(status) ? status : "uncompiled";
   const target = name && ["builtin", "mcp", "hosted", "client"].includes(action) ? identifier(rawTarget) : "";
   const reason = action === "invalid" ? failure(rawTarget) : "";
-  const removed = action === "panel" || action === "duplicate_search";
-  return { position, name, action, label: actions.get(action), target, reason, removed,
+  const removed = action === "panel" || action === "duplicate_search" || action === "deferred_placeholder";
+  const label = action === "mcp" && name
+    ? (/^mcp__[^_].*__.+/.test(name) ? "客户端 MCP 声明" : "MCP 兼容映射")
+    : actions.get(action);
+  return { position, name, action, label, target, reason, removed,
     nonNative: removed || action === "mcp" || action === "client" };
 }
 

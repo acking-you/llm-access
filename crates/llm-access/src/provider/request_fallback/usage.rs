@@ -390,6 +390,20 @@ impl ChainStore {
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .unwrap_or_else(|| json!({}));
+                // Relay decisions can postdate provider finalization. Merge
+                // the bounded receipt at the last request-level write.
+                if let (Some(window), Some(policy)) = (
+                    self.summary_windows.get_mut().remove(&attempt.event_id),
+                    detail.get_mut("kiro_tool_policy").and_then(Value::as_object_mut),
+                ) {
+                    policy.insert("summary_window".into(), window);
+                }
+                if self.relay_failure.get_mut().get(&attempt.event_id).is_some_and(|f| f.committed) {
+                    if let Some(retry) = detail.get_mut("stream_retry").and_then(Value::as_object_mut) {
+                        retry.insert("scope".into(), json!("committed"));
+                        retry.insert("account_retryable".into(), json!(false));
+                    }
+                }
                 // The provider may have been dropped before its finalizer.
                 // Use only the physical sends owned by this layer.
                 let trace = self.protocol_trace.at(*index);

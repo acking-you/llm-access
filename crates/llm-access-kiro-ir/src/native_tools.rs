@@ -55,6 +55,15 @@ impl ToolBridge {
         self.0.as_ref().is_some_and(|p| p.claude.is_some())
     }
 
+    /// Excludes hosted, forced-off, history-only and structured-output tools.
+    pub fn has_claude_client_tools(&self) -> bool {
+        self.0.as_ref().is_some_and(|plan| {
+            plan.claude.is_some()
+                && (plan.bindings.iter().any(|b| plan.names.contains(b.target))
+                    || plan.client.iter().any(|t| plan.names.contains(t.target())))
+        })
+    }
+
     /// Resolve an exact original declaration, without accepting aliases
     /// inferred from a caller-provided namespace.
     pub fn alias(&self, client: &str) -> Option<&'static str> {

@@ -33,7 +33,7 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
         {plan.claude ? <>
           <span>声明 <b>{plan.total}</b></span>
           <span>内置 <b>{plan.mapped}</b></span>
-          <span>客户端 MCP <b>{plan.claude.mcp}</b></span>
+          <span>MCP 兼容映射 <b>{plan.claude.mcp}</b></span>
           {plan.claude.hosted > 0 && <span>托管搜索 <b>{plan.claude.hosted}</b></span>}
           {plan.claude.excluded > 0 && <span>移除 <b>{plan.claude.excluded}</b></span>}
         </> : <span>已映射 <b>{plan.mapped} / {plan.total}</b></span>}
@@ -59,7 +59,8 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
         {plan.clientSearch && <span>客户端 web_search 使用独立别名，返回时还原名称。</span>}
       </div>}
       {plan.claude && <div className="harness-tools-retained">
-        {plan.claude.mcp > 0 && <span>MCP 已还原 {plan.claude.mcpRestored} 次调用，交由客户端授权执行。</span>}
+        {plan.claude.mcp > 0 && <span>已还原 {plan.claude.mcpRestored} 次调用，交由客户端授权执行。</span>}
+        {plan.claude.placeholder > 0 && <span>已移除 Claude Code 的延迟加载占位项，保留 ToolSearch。</span>}
         {plan.claude.panel > 0 && <span>已移除 {plan.claude.panel} 个界面开关。</span>}
         {plan.claude.duplicate > 0 && <span>已移除 {plan.claude.duplicate} 个重复的工具发现入口。</span>}
         {plan.claude.historyOnly > 0 && <span>另有 {plan.claude.historyOnly} 个工具仅供历史引用，不能再次调用。</span>}

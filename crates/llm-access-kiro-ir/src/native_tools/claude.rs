@@ -37,6 +37,8 @@ pub struct ClaudeDeclaration<'a> {
 pub struct ClaudeCatalog<'a> {
     /// Harness classified at the authenticated ingress.
     pub family: &'a str,
+    /// Original deferred-loading marker verified before transport lowering.
+    pub deferred_placeholder: bool,
     /// Complete catalog proof for compatible unknown clients, when required.
     pub verified: Option<&'a VerifiedCatalog>,
     /// Transport aliases resolved to their original qualified names.
@@ -136,12 +138,20 @@ fn mcp_name(
 }
 
 fn optional(
+    catalog: &ClaudeCatalog<'_>,
     tool: &ClientFunction,
     spec: &ToolSpecification,
     c: &Conversation,
 ) -> Option<&'static str> {
     let schema = &spec.input_schema.json;
     match tool.source.as_str() {
+        "DeferredToolPlaceholder"
+            if catalog.family == "claude-code" && catalog.deferred_placeholder
+                && tool.wire == tool.source
+                && c.tools.iter().any(|t| t.tool_specification.name == "ToolSearch") =>
+        {
+            Some("deferred_placeholder")
+        },
         "show_tool_panel" | "hide_tool_panel" | "toggle_tool_panel"
             if schema["properties"]
                 .as_object()
@@ -295,7 +305,7 @@ impl ClaudeCatalog<'_> {
                 .find(|spec| spec.name == tool.wire)
                 .ok_or("declarations")?;
             if automatic && !used.contains(tool.wire.as_str()) {
-                if let Some(reason) = optional(&tool, spec, c) {
+                if let Some(reason) = optional(self, &tool, spec, c) {
                     policy.exclusions.insert(tool.source, reason);
                     policy.excluded.insert(tool.wire);
                     *policy.reasons.entry(reason).or_default() += 1;

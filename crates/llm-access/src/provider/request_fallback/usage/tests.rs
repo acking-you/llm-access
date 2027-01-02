@@ -60,6 +60,7 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         observed: Mutex::default(),
         observed_notify: tokio::sync::Notify::new(),
         relay_failure: Mutex::default(),
+        summary_windows: Mutex::default(),
         progress: Arc::default(),
         events: Mutex::default(),
         outcome: Mutex::default(),

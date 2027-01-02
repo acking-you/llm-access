@@ -119,9 +119,11 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
         <p>{tools.reason}。本层未发起推理，未对账号记错。后续节点仍使用客户端的工具目录。</p>
       </> : <>
         <strong>Claude 主池 · 工具预处理</strong>
-        <p>{[`声明 ${tools.declared} 个`, `内置 ${tools.builtin}`, `客户端 MCP ${tools.mcp}`,
+        <p>{[`声明 ${tools.declared} 个`, `内置 ${tools.builtin}`, `MCP 兼容映射 ${tools.mcp}`,
           tools.hosted > 0 && `托管搜索 ${tools.hosted}`, tools.excluded > 0 && `移除辅助项 ${tools.excluded}`,
           tools.history > 0 && `仅供历史引用 ${tools.history}`].filter(Boolean).join(" · ")}</p>
+        {tools.summary && <p><strong>首段摘要暂存 {tools.summary.ms} ms</strong> · 上限 {tools.summary.limit} ms · {tools.summary.reason}</p>}
+        {tools.committed && <p>已向客户端发送输出。为防止重复调用工具，本次未切换节点。</p>}
       </>}
     </section>}
     <ModelSwitches diagnostics={diagnostics} />

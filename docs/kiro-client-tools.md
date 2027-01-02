@@ -90,12 +90,25 @@ With native tools enabled the gateway compiles every declaration for the
 Kiro Claude business request. It uses checked built-in contracts first.
 Under automatic selection it can remove an unused, closed, zero-argument
 tool panel toggle or a redundant tool_search entry with the same schema and
-nonempty description as ToolSearch. Forced and historical calls remain.
+nonempty description as ToolSearch. Claude Code's deferred loading marker
+can also be dropped only with its original flag, exact reserved description,
+empty object schema and a companion ToolSearch. Forced and historical calls
+remain.
 
-Other eligible functions use a client-owned MCP bridge. The gateway uses
-mcp_server_operation names, with the client namespace for regular client
-functions. It validates arguments and restores client names and call IDs.
-Execution stays with the client. History placeholders cannot be called.
+Other eligible functions use MCP-compatible names. A client declaration
+of the form `mcp__server__operation` supplies its own namespace. For regular
+functions the gateway uses `mcp_client_operation`. It validates arguments,
+restores names and preserves call IDs. Execution and approval stay with the
+client. This mapping does not connect to an MCP server. History placeholders
+cannot be called.
+
+On streaming Claude attempts with callable client tools and a remaining
+fallback, the relay holds only an initial public summary for up to 150 ms,
+64 KiB or 128 events. A normal text or tool frame releases it immediately.
+A confirmed local tool-argument failure during this window can discard the
+unpublished summary and use the existing fallback policy. Once public output
+has been forwarded, the relay cannot switch providers. Usage records the
+duration and disposition without saving summary content in the receipt.
 
 A contract conflict stops this leg before inference. Existing fallback nodes
 receive their original tools. The local failure incurs no account penalty.

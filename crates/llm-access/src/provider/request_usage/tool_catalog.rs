@@ -13,6 +13,7 @@ const MAX_NAME_BYTES: usize = 24 * 1024;
 pub(super) struct Original {
     total: usize,
     names: Vec<Option<String>>,
+    pub(super) deferred_placeholder: bool,
 }
 
 fn visible(name: &str) -> bool {
@@ -69,9 +70,27 @@ impl Original {
             left = remaining;
             names.push(name.map(str::to_owned));
         }
+        // Only the original Claude Code marker is disposable. The lowered
+        // Messages schema no longer contains the defer_loading flag.
+        let deferred_placeholder = tools.len() <= MAX_ENTRIES
+            && tools.iter().any(|t| t["name"] == "ToolSearch")
+            && tools
+                .iter()
+                .filter(|t| t["name"] == "DeferredToolPlaceholder")
+                .count()
+                == 1
+            && tools.iter().any(|t| {
+                t["name"] == "DeferredToolPlaceholder"
+                    && t["defer_loading"] == true
+                    && t["description"]
+                        == "Reserved placeholder that keeps deferred tool loading active; never \
+                            call this tool."
+                    && t["input_schema"] == json!({"type":"object","properties":{}})
+            });
         Self {
             total: tools.len(),
             names,
+            deferred_placeholder,
         }
     }
 }

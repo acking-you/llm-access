@@ -331,6 +331,22 @@ const toolPolicyReasons = new Map([
   ["budget", "工具目录超过安全处理上限"], ["ambiguous", "存在多种不同的映射方式"],
 ]);
 
+const summaryReasons = new Map([
+  ["deadline", "到达时限，已放行摘要"],
+  ["capacity", "达到缓冲上限，已放行摘要"],
+  ["forward", "后续内容到达，已按顺序放行"],
+  ["error", "遇到其他错误，保留已生成的摘要"],
+  ["invalid_arguments", "工具参数异常，已丢弃未发送的摘要，交回原回退链"],
+]);
+
+function summaryWindow(input: unknown) {
+  const raw = object(input);
+  const reason = typeof raw.reason === "string" && summaryReasons.get(raw.reason);
+  const ms = raw.elapsed_ms;
+  if (!reason || raw.limit_ms !== 150 || typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0) return;
+  return { ms, limit: raw.limit_ms, reason };
+}
+
 export function kiroToolPolicy(diagnostics: JsonObject) {
   const rule = object(diagnostics.kiro_tool_policy);
   if (rule.version !== 1 || object(diagnostics.request_chain).record_kind === "request") return;
@@ -343,7 +359,8 @@ export function kiroToolPolicy(diagnostics: JsonObject) {
   const valid = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1024;
   if (valid(declared) && valid(builtin) && valid(mcp) && valid(excluded) && valid(hosted) && hosted <= 1 &&
     valid(history_only) && declared === builtin + mcp + excluded + hosted && declared + history_only <= 1024) {
-    return { skipped: false as const, declared, builtin, mcp, excluded, hosted, history: history_only };
+    return { skipped: false as const, declared, builtin, mcp, excluded, hosted, history: history_only,
+      summary: summaryWindow(rule.summary_window), committed: object(diagnostics.stream_retry).scope === "committed" };
   }
 }
 

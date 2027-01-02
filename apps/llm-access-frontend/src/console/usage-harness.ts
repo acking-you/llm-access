@@ -348,13 +348,14 @@ function nativeReceipt(value: unknown, expectedCustom: number) {
   const reasons = record(raw.excluded_reasons);
   const panel = count(reasons.panel);
   const duplicate = count(reasons.duplicate_search);
+  const placeholder = count(reasons.deferred_placeholder);
   const custom = count(raw.custom);
   const customRestored = count(raw.custom_restored);
   if (strict) {
     if (!natural(raw.declared, 1024) || !natural(raw.mcp, total) || !natural(raw.excluded, total) ||
       !natural(raw.hosted, 1) || !natural(raw.history_only, 1024 - total) || !natural(raw.mcp_restored, 1_000_000) ||
       !natural(raw.restored, 1_000_000) || raw.custom != null || raw.custom_restored != null ||
-      total !== mapped + mcp + excluded + hosted || excluded !== panel + duplicate ||
+      total !== mapped + mcp + excluded + hosted || excluded !== panel + duplicate + placeholder ||
       (!mcp && mcpRestored) || (!total && !historyOnly)) return;
   } else if (raw.version !== 1 || !total || custom !== expectedCustom || (raw.custom != null && raw.custom !== custom) ||
       (raw.custom_restored != null && raw.custom_restored !== customRestored) ||
@@ -385,7 +386,7 @@ function nativeReceipt(value: unknown, expectedCustom: number) {
   });
   const failure = raw.failure == null ? "" : labelFor(nativeErrors, raw.failure) || "返回格式异常";
   return { total, mapped, bindings, skipped, restored: count(raw.restored) + customRestored + (strict ? mcpRestored : 0), failure,
-    ...(strict ? { claude: { mcp, mcpRestored, hosted, excluded, historyOnly, panel, duplicate } } : {}),
+    ...(strict ? { claude: { mcp, mcpRestored, hosted, excluded, historyOnly, panel, duplicate, placeholder } } : {}),
     ...(custom ? { custom, customRestored, clientSearch: raw.client_web_search === true } : {}) };
 }
 
