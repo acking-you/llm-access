@@ -34,3 +34,21 @@
   .kr-bars { gap:6px; }
   .kr-bars button { padding:9px; }
 }
+
+.kr-patterns { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:16px 0 10px; }
+.kr-patterns > div { padding:12px; border-radius:8px; background:var(--card-2); min-width:0; }
+.kr-patterns b { display:block; font-size:13px; }
+.kr-page .kr-match { display:block; max-width:100%; height:auto; white-space:normal; overflow-wrap:anywhere; text-align:left; }
+.kr-changes { margin:14px 0; max-height:340px; overflow:auto; }
+.kr-changes > div { display:grid; grid-template-columns:minmax(130px,1fr) 100px minmax(150px,1.6fr) auto; gap:12px; align-items:center; border-top:1px solid var(--border); padding:10px 0; font-size:13px; overflow-wrap:anywhere; }
+.kr-changes strong { color:var(--warning); }
+.kr-changes strong[data-kind="claude_recovered"] { color:var(--success,var(--primary)); }
+#refusal-browser { scroll-margin-top:65px; }
+@container(max-width:740px) {
+  .kr-patterns { grid-template-columns:1fr; gap:6px; }
+  .kr-changes > div { grid-template-columns:1fr auto; align-items:start; }
+}
+@container(max-width:420px) {
+  .kr-changes > div { grid-template-columns:minmax(0,1fr); gap:7px; }
+  .kr-changes .ghost { justify-self:start; }
+}

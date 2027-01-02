@@ -101,6 +101,30 @@ async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_at
             .clone()
     };
     let proof = encode(&original);
+    let mut moved = rolling.clone();
+    for target in ["/messages/0", "/messages/0/content/0", "/messages/0/content/1"] {
+        moved.pointer_mut(target).expect("block")["cache_control"] =
+            json!({"type":"ephemeral","ttl":"1h"});
+    }
+    assert_eq!(encode(&moved)["parent"], proof["full"]);
+    moved["messages"][0]["content"][0]["cache_control"]["extra"] = json!(true);
+    assert_ne!(encode(&moved)["parent"], proof["full"]);
+    let msg = |content: Value| {
+        message_fingerprint(&[json!({"role":"user","content":content})]).expect("valid message")
+    };
+    let plain = msg(json!("unchanged"));
+    assert_eq!(
+        plain,
+        msg(json!([{"type":"text","text":"unchanged","cache_control":{"type":"ephemeral"}}]))
+    );
+    assert_ne!(plain, msg(json!([{"type":"text","text":"unchanged","citations":[]}])));
+    for name in ["input", "content"] {
+        let mut block = json!({"type":if name=="input" {"tool_use"}else{"tool_result"}});
+        block[name] = json!({"cache_control":{"type":"ephemeral"}});
+        let first = msg(json!([block]));
+        block[name] = json!({});
+        assert_ne!(first, msg(json!([block])));
+    }
     assert!(proof["full"].is_string());
     assert_eq!(encode(&rolling)["parent"], proof["full"]);
     assert!(!pending
@@ -128,6 +152,8 @@ async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_at
         assert!(native.verified_liftgate_parent(key, h, request).await.is_none());
         let denied = ledger.link(key, h, request, CURRENT, MODEL).await;
         assert_eq!(denied.denial(), Some("scope_conflict"));
+        assert_eq!(denied.pending(MODEL,PROTOCOL)["tool_match_failure"],
+            if request == &changed {"arguments_changed"} else {"principal_mismatch"});
         assert!(denied.header().is_none());
     }
 }
@@ -272,6 +298,19 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
     let mut late = v.clone();
     late["transfer"]["reuse"] = json!("expired_tool_results");
     assert_eq!(parse(&late).expect("late batch")["transfer"]["reuse"], "expired_tool_results");
+    let mut rejected = v.clone();
+    rejected["stage"] = json!("P3");
+    rejected["status"] = json!("failed");
+    rejected["failure"] = json!("invalid_batch");
+    rejected["transfer"]["tool_match_failure"] = json!("parent_mismatch");
+    assert_eq!(
+        parse(&rejected).expect("rejected receipt")["transfer"]["tool_match_failure"],
+        "parent_mismatch"
+    );
+    rejected["transfer"]["tool_match_failure"] = json!("not a reason or safe to log");
+    assert!(parse(&rejected).expect("filtered receipt")["transfer"]
+        .get("tool_match_failure")
+        .is_none());
     let received = parse(&v).expect("valid fixture");
     assert_eq!(received["receipt_verified"], true);
     assert_eq!(received["transfer"]["confirmed_parts"], 4);

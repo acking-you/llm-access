@@ -362,7 +362,7 @@ async fn dispatch_proxy(
         }
         let observed =
             if let (Some(ledger), Some(value)) = (super::liftgate::ledger(), value.as_ref()) {
-                Some((ledger.issuer(&key.key_id, &parts.headers, value).await, Default::default()))
+                Some((ledger.issuer(&key.key_id, &super::request_usage::handoff_headers(&parts.headers), value).await, Default::default()))
             } else {
                 None
             };

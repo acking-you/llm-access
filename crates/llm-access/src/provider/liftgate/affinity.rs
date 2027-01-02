@@ -43,18 +43,16 @@ pub(super) struct Pending {
 // Transport cache breakpoints can move between requests. Nested arguments,
 // tool results, images and all user/assistant text remain significant.
 fn prefix(body: &Value, messages: &[Value]) -> Option<[u8; 32]> {
+    let total = body["messages"].as_array()?.len();
+    let original = super::super::request_usage::original_prefix(total, messages.len())
+        .or_else(|| llm_access_handoff::message_fingerprint(messages))?;
     let mut hash = Sha256::new();
     serde_json::to_writer(
         &mut hash,
-        &(&body["model"], &body["system"], &body["thinking"], messages.len()),
+        &(&body["model"], llm_access_handoff::Content(&body["system"]), &body["thinking"], messages.len()),
     )
     .ok()?;
-    for message in messages {
-        let mut msg = message.clone();
-        history::normalize_markers(std::slice::from_mut(&mut msg));
-        msg.sort_all_objects();
-        serde_json::to_writer(&mut hash, &msg).ok()?;
-    }
+    hash.update(original);
     Some(hash.finalize().into())
 }
 
@@ -148,7 +146,7 @@ impl Continuation {
         }
         let parent = service
             .ledger
-            .verified_liftgate_parent(key, headers, body)
+            .verified_liftgate_parent(key, &super::super::request_usage::handoff_headers(headers), body)
             .await?;
         let (model, _) = service
             .catalog

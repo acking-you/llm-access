@@ -45,6 +45,17 @@ pub struct Sample {
     pub downstream_started: bool,
     pub fallback_eligible: bool,
     pub history_tag: Option<String>,
+    /// Key-scoped, explicit conversation only. Never used to authorize a send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tag: Option<String>,
+    /// Only the previously computed tool-catalog fingerprint, never its
+    /// contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_images: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

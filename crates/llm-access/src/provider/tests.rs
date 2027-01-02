@@ -1103,6 +1103,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_refusal_turn: None,
         kiro_model_fallback_header: None,
         kiro_upstream_request_id: None,
     }
@@ -10729,6 +10730,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_refusal_turn: None,
         kiro_model_fallback_header: None,
         kiro_upstream_request_id: None,
     };
@@ -10841,6 +10843,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_refusal_turn: None,
         kiro_model_fallback_header: None,
         kiro_upstream_request_id: None,
     };
@@ -10963,6 +10966,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_refusal_turn: None,
         kiro_model_fallback_header: None,
         kiro_upstream_request_id: None,
     };
@@ -11044,6 +11048,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_refusal_turn: None,
         kiro_model_fallback_header: None,
         kiro_upstream_request_id: None,
     };

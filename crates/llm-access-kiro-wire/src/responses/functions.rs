@@ -189,12 +189,9 @@ impl Decoder {
         }
         // Validate the entire group before publishing a single tool. Clients
         // can act on a complete argument object before a stop marker arrives.
-        for call in self.calls.values() {
+        for call in self.calls.values_mut() {
             ensure!(call.closed, "CreateResponse function has no completion evidence");
-            ensure!(
-                super::arguments::valid(&call.input),
-                "CreateResponse function arguments are not an unambiguous JSON object"
-            );
+            super::arguments::validate(&mut call.input)?;
         }
         let mut calls: Vec<_> = std::mem::take(&mut self.calls).into_iter().collect();
         // Parallel calls can be announced out of order. Where every call

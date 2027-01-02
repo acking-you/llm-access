@@ -50,12 +50,12 @@ impl ToolBridge {
     /// Resolve an exact original declaration, without accepting aliases
     /// inferred from a caller-provided namespace.
     pub fn alias(&self, client: &str) -> Option<&'static str> {
-        self.0
-            .as_ref()?
-            .bindings
+        let plan = self.0.as_ref()?;
+        plan.bindings
             .iter()
             .find(|b| b.qualified == client)
             .map(|b| b.target)
+            .or_else(|| plan.client.iter().find(|c| c.qualified == client)?.alias())
     }
 
     /// Bounded receipt. Only reviewed rule constants may appear by name.
@@ -69,6 +69,9 @@ impl ToolBridge {
         });
         if !data.client.is_empty() {
             receipt["custom"] = json!(data.client.len());
+            if data.client.iter().any(|c| c.alias().is_some()) {
+                receipt["client_web_search"] = json!(true);
+            }
             receipt["custom_restored"] = json!(data.client_restored.load(Ordering::Relaxed));
         }
         Some(receipt)
@@ -111,12 +114,14 @@ impl ToolBridge {
 
     fn apply(&self, conversation: &mut Conversation) {
         let Some(plan) = &self.0 else { return };
-        if !plan.bindings.is_empty() {
+        if !plan.bindings.is_empty() || plan.client.iter().any(|c| c.alias().is_some()) {
             for tool in &mut conversation.tools {
                 let spec = &mut tool.tool_specification;
                 if let Some(binding) = plan.bindings.iter().find(|b| b.wire == spec.name) {
                     binding.schema(&mut spec.input_schema.json);
                     spec.name = String::from(binding.target);
+                } else if let Some(alias) = plan.client.iter().find(|c| c.wire == spec.name).and_then(|c| c.alias()) {
+                    spec.name = alias.to_owned();
                 }
             }
             for turn in &mut conversation.history {
@@ -139,6 +144,10 @@ impl ToolBridge {
             .iter()
             .find(|b| b.wire == call.name || b.qualified == call.name)
         else {
+            if let Some(alias) = plan.client.iter().find(|c| c.wire == call.name || c.qualified == call.name)
+                .and_then(|c| c.alias()) {
+                call.name = alias.to_owned();
+            }
             return;
         };
         if let Some(obj) = call.input.as_object_mut().filter(|obj| b.accepts(obj)) {

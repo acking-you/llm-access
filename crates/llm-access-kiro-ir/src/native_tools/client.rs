@@ -10,6 +10,8 @@ use super::{rules, AssistantPart, Conversation, Turn};
 
 const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 const MAX_PATTERN_PROGRAM: usize = 256 * 1024;
+// This name is reserved locally, never a hosted or built-in operation.
+const CLIENT_SEARCH: &str = "client_web_search_v1";
 
 #[derive(Clone)]
 pub(super) struct ClientFunction {
@@ -51,7 +53,11 @@ impl ClientFunction {
             || lower_name.starts_with("sf_emit_structured_output")
             || lower_name.starts_with("mcp__responses__")
             || rules::same_name(&lower_name)
-            || lower_name == "web_search"
+            || lower_name == CLIENT_SEARCH
+            || (lower_name == "web_search"
+                && (name != "web_search"
+                    || schema.pointer("/properties/query/type").and_then(Value::as_str) != Some("string")
+                    || !schema["required"].as_array().is_some_and(|r| r.iter().any(|v| v == "query"))))
         {
             return Err("reserved");
         }
@@ -112,6 +118,14 @@ impl ClientFunction {
         })
     }
 
+    pub fn alias(&self) -> Option<&'static str> {
+        (self.source == "web_search").then_some(CLIENT_SEARCH)
+    }
+
+    pub fn target(&self) -> &str {
+        self.alias().map_or(&self.wire, |name| name)
+    }
+
     pub fn accepts(&self, input: &Value) -> bool {
         input
             .as_object()
@@ -120,6 +134,12 @@ impl ClientFunction {
     }
 
     pub fn check_call(&self, name: &str, input: &Value) -> Result<bool, &'static str> {
+        if self
+            .alias()
+            .is_some_and(|reserved| reserved.eq_ignore_ascii_case(name))
+        {
+            return Err("history");
+        }
         if self.wire == name || self.qualified == name {
             return self.accepts(input).then_some(true).ok_or("history");
         }
@@ -138,7 +158,9 @@ impl ClientFunction {
             .next()
             .ok_or("declarations")?
             .tool_specification;
-        if spec.name != self.wire
+        if self.alias().is_some_and(|alias| conversation.tools.iter().any(|t|
+            t.tool_specification.name.eq_ignore_ascii_case(alias)))
+            || spec.name != self.wire
             || declarations.next().is_some()
             || fingerprint(spec.input_schema.json.clone())? != self.contract.compiled
         {

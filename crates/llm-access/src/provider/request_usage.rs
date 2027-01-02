@@ -22,6 +22,12 @@ use llm_access_kiro::{
 };
 use serde_json::{json, Value};
 
+mod handoff;
+pub(super) use handoff::{
+    handoff_header, handoff_headers, original_prefix, refusal_shape, remember_image_history,
+    RefusalShape,
+};
+
 tokio::task_local! { pub(super) static CURRENT: Arc<RequestUsage>; }
 
 /// Detached reviewers keep only an ID and a small list of receipt links.
@@ -32,8 +38,8 @@ pub(super) struct Receipts {
     links: Arc<parking_lot::Mutex<Vec<Value>>>,
 }
 
-// Only audit ownership crosses the boundary into a delayed stream or the
-// private review service. The request lease and review approvals never do.
+// Detached reviewers get only audit ownership. The request lease and
+// review approvals never cross the boundary.
 tokio::task_local! { pub(super) static REVIEW_RECEIPTS: Arc<Receipts>; }
 
 impl Receipts {
@@ -194,13 +200,13 @@ pub(super) struct RequestUsage {
     pub id: String,
     recorded: AtomicBool,
     client: Option<ClientHint>,
+    handoff: Arc<handoff::Evidence>,
     method: Method,
     uri: Uri,
     started_at: std::time::Instant,
     admission_wait_ms: AtomicU64,
     response_bytes: AtomicU64,
     admission_error: std::sync::OnceLock<String>,
-    image_history: std::sync::OnceLock<llm_access_handoff::ImageHistory>,
     reservation: std::sync::OnceLock<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>,
     instruction_normalization: std::sync::OnceLock<(
         Option<Bytes>,
@@ -222,11 +228,14 @@ impl RequestUsage {
         // handler task-local scope ended. Never leak the binding to the next
         // response polled on the same executor.
         let book = Arc::new(self.receipts.clone());
+        let evidence = self.handoff.clone();
         let meter = llm_access_core::routes::is_responses_path(self.uri.path()).then_some(self);
         response.map(|body| {
             let mut data = body.into_data_stream();
             Body::from_stream(futures_util::stream::poll_fn(move |cx| {
-                let item = REVIEW_RECEIPTS.sync_scope(book.clone(), || data.poll_next_unpin(cx));
+                let item = REVIEW_RECEIPTS.sync_scope(book.clone(), || {
+                    handoff::STREAM.sync_scope(evidence.clone(), || data.poll_next_unpin(cx))
+                });
                 if let (Some(counter), std::task::Poll::Ready(Some(Ok(bytes)))) = (&meter, &item) {
                     counter.response_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 }
@@ -236,7 +245,7 @@ impl RequestUsage {
     }
 
     pub(super) fn from_request(request: &axum::http::Request<Body>) -> Arc<Self> {
-        Self::start(request.method().clone(), request.uri().clone(), client_hint(request.headers()))
+        Self::start(request.method().clone(), request.uri().clone(), Some(request.headers()))
     }
 
     #[cfg(test)]
@@ -244,22 +253,22 @@ impl RequestUsage {
         Self::start(method, uri, None)
     }
 
-    fn start(method: Method, uri: Uri, client: Option<ClientHint>) -> Arc<Self> {
+    fn start(method: Method, uri: Uri, headers: Option<&HeaderMap>) -> Arc<Self> {
         let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
             native_tools: std::sync::OnceLock::new(),
             recent_refusals: Default::default(),
             receipts: Receipts::new(id.clone()),
+            handoff: Arc::new(handoff::Evidence::new(id.clone(), headers)),
             id,
             recorded: AtomicBool::new(false),
-            client,
+            client: headers.and_then(client_hint),
             method,
             uri,
             started_at: std::time::Instant::now(),
             admission_wait_ms: AtomicU64::new(0),
             response_bytes: AtomicU64::new(0),
             admission_error: std::sync::OnceLock::new(),
-            image_history: std::sync::OnceLock::new(),
             reservation: std::sync::OnceLock::new(),
             instruction_normalization: std::sync::OnceLock::new(),
         })
@@ -285,6 +294,8 @@ impl RequestUsage {
         image_pruning: Option<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>,
         elapsed_ms: i64,
     ) {
+        self.handoff
+            .record_shape(&report.harness, image_pruning.as_ref());
         let _ = self.instruction_normalization.set((
             (llm_access_core::routes::is_responses_path(self.uri.path())
                 || report.changed()
@@ -541,33 +552,6 @@ pub(crate) async fn middleware(
             .await;
     }
     context.attach_response(response).await
-}
-
-pub(super) fn remember_image_history(history: llm_access_handoff::ImageHistory) {
-    let _ = CURRENT.try_with(|context| {
-        let _ = context.image_history.set(history);
-    });
-}
-
-/// A nested request or detached retry must never inherit another turn's proof.
-pub(super) fn handoff_header(
-    usage: &str,
-    link: &llm_access_handoff::Link,
-) -> Option<axum::http::HeaderValue> {
-    CURRENT
-        .try_with(|context| {
-            let history = context.image_history.get().filter(|_| context.id == usage);
-            let report = context
-                .instruction_normalization
-                .get()
-                .and_then(|(_, _, pruning, _)| pruning.as_ref());
-            link.header_with_history(
-                history
-                    .zip(report)
-                    .map(|(history, r)| (history, r.input_images, r.retained_images)),
-            )
-        })
-        .unwrap_or_else(|_| link.header())
 }
 
 pub(super) fn current_id() -> Option<String> {

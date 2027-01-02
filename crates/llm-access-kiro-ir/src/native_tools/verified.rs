@@ -38,7 +38,7 @@ impl Declaration {
     fn target(&self) -> &str {
         match self {
             Self::Native(b) => b.target,
-            Self::Client(c) => &c.qualified,
+            Self::Client(c) => c.target(),
         }
     }
     fn check_call(&self, name: &str, input: &Value) -> Result<bool, &'static str> {
@@ -300,6 +300,8 @@ impl VerifiedCatalog {
                 matches!(value.as_str(), Some("function" | "custom" | "client"))
             });
             let binding = match (name, wire) {
+                (Some("web_search"), Some(_)) if ["max_uses", "allowed_domains", "blocked_domains", "user_location"]
+                    .iter().any(|field| tool.get(*field).is_some()) => Err("reserved"),
                 (Some(name), Some(wire)) if direct => {
                     match (unique_rule(name, wire, schema), lower) {
                         (Err("no_equivalent"), Some(lower)) => {
@@ -412,7 +414,7 @@ impl VerifiedCatalog {
                     let mut tool = client.clone();
                     tool.wire.clone_from(&spec.name);
                     tool.check_again(conversation)?;
-                    plan.names.insert(spec.name.clone());
+                    plan.names.insert(tool.target().to_owned());
                     plan.client.push(tool);
                 }
             }

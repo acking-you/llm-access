@@ -534,7 +534,7 @@ async fn dispatch_fallback_attempt(
             .ledger()
             .link(
                 &input.key.key_id,
-                &input.request_headers,
+                &super::request_usage::handoff_headers(&input.request_headers),
                 &body,
                 usage_id,
                 input.original_model.as_deref().unwrap_or(&target_model),

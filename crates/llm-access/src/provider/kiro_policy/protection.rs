@@ -13,7 +13,7 @@ use llm_access_core::store::{AuthenticatedKey, ProviderKiroRoute};
 use llm_access_kiro::{
     anthropic::{
         converter::{current_user_message_range, ResolvedConversationId, SessionIdSource},
-        types::MessagesRequest,
+        types::{Message, MessagesRequest},
     },
     scheduler::refusals::{Book, History, Hold, Reason, Sample, WINDOW_MS},
     wire::MetadataEvent,
@@ -88,9 +88,152 @@ impl Write for Fingerprint {
     }
 }
 
+pub(in crate::provider) struct HistoryHit {
+    pub(in crate::provider) hold: Hold,
+    pub(in crate::provider) matched: usize,
+    pub(in crate::provider) source: &'static str,
+}
+
+impl Fingerprint {
+    fn message(&mut self, message: &Message, legacy: bool) -> serde_json::Result<()> {
+        serde_json::to_writer(&mut *self, &message.role)?;
+        let content = &message.content;
+        if let Some(text) = llm_access_handoff::plain_text(content).filter(|_| !legacy) {
+            serde_json::to_writer(&mut *self, text)?;
+        } else if let Some(blocks) = content.as_array() {
+            self.0.update(b"[");
+            for block in blocks {
+                if let Some(object) = block.as_object() {
+                    self.0.update(b"{");
+                    for (key, value) in object {
+                        if (key == "cache_control"
+                            && (legacy || llm_access_handoff::ephemeral_marker(value)))
+                            || (key == "signature" && block["type"] == "thinking")
+                        {
+                            continue;
+                        }
+                        serde_json::to_writer(&mut *self, key)?;
+                        self.0.update(b":");
+                        serde_json::to_writer(&mut *self, value)?;
+                        self.0.update(b",");
+                    }
+                    self.0.update(b"}");
+                } else {
+                    serde_json::to_writer(&mut *self, block)?;
+                }
+                self.0.update(b",");
+            }
+            self.0.update(b"]");
+        } else {
+            serde_json::to_writer(&mut *self, content)?;
+        }
+        self.0.update(b"\n");
+        Ok(())
+    }
+
+    fn history(&self, owner: &str, length: usize) -> History {
+        History {
+            owner: owner.to_owned(),
+            length,
+            digest: format!("{:x}", self.0.clone().finalize()),
+        }
+    }
+}
+
+/// Prefer the immutable pre-pruning history. A later screenshot can displace
+/// several older ones. The post-pruning body is only a compatibility lookup
+/// for older holds and for a text-only turn before the first image arrived.
+fn match_history(
+    book: &Book,
+    owner: String,
+    scoped: bool,
+    messages: &[Message],
+) -> serde_json::Result<(History, Option<HistoryHit>)> {
+    let total = messages.len();
+    let checkpoints: Vec<_> = book
+        .prefix_lengths(&owner, total.saturating_add(1))
+        .into_iter()
+        .filter(|&n| scoped || n != 1 || n == total)
+        .collect();
+    let original = |n| {
+        let proof = request_usage::original_prefix(total, n)?;
+        let mut digest = Sha256::new();
+        digest.update(b"kiro-refusal-images-v1\0");
+        digest.update(owner.as_bytes());
+        digest.update(proof);
+        Some(History {
+            owner: owner.clone(),
+            length: n,
+            digest: format!("{:x}", digest.finalize()),
+        })
+    };
+    let full = original(total);
+    if let Some(history) = full.as_ref() {
+        for &n in &checkpoints {
+            if let Some(hold) = original(n).and_then(|h| book.history(&h)) {
+                return Ok((
+                    history.clone(),
+                    Some(HistoryHit {
+                        hold,
+                        matched: n,
+                        source: "original_images",
+                    }),
+                ));
+            }
+        }
+        if checkpoints.is_empty() {
+            return Ok((history.clone(), None));
+        }
+    }
+    let end = if full.is_some() { checkpoints.last().copied().unwrap_or_default() } else { total };
+    let mut fingerprint = Fingerprint(Sha256::new());
+    fingerprint.0.update(owner.as_bytes());
+    let mut hit = None;
+    for (i, message) in messages.iter().take(end).enumerate() {
+        fingerprint.message(message, false)?;
+        let n = i + 1;
+        if hit.is_none() && (n == total || checkpoints.binary_search(&n).is_ok()) {
+            hit = book
+                .history(&fingerprint.history(&owner, n))
+                .map(|hold| HistoryHit {
+                    hold,
+                    matched: n,
+                    source: "normalized",
+                });
+        }
+    }
+    // Only during an active protection window, check the previous wire
+    // encoding too. Never refresh a hold or store two copies of a message.
+    if hit.is_none() && !checkpoints.is_empty() {
+        let mut old = Fingerprint(Sha256::new());
+        old.0.update(owner.as_bytes());
+        for (i, message) in messages
+            .iter()
+            .take(*checkpoints.last().unwrap_or(&0))
+            .enumerate()
+        {
+            old.message(message, true)?;
+            let n = i + 1;
+            if checkpoints.binary_search(&n).is_ok() {
+                if let Some(hold) = book.history(&old.history(&owner, n)) {
+                    hit = Some(HistoryHit {
+                        hold,
+                        matched: n,
+                        source: "legacy",
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    Ok((full.unwrap_or_else(|| fingerprint.history(&owner, total)), hit))
+}
+
 #[derive(Debug)]
 pub(in crate::provider) struct Turn {
     history: History,
+    scoped: bool,
+    shape: request_usage::RefusalShape,
     key_name: String,
     usage_id: Option<String>,
     current: &'static str,
@@ -110,67 +253,13 @@ impl Turn {
         session: &ResolvedConversationId,
         payload: &MessagesRequest,
         eligible: bool,
-    ) -> anyhow::Result<(Arc<Self>, Option<Hold>)> {
+    ) -> anyhow::Result<(Arc<Self>, Option<HistoryHit>)> {
         let scope = match &session.session_tracking.source {
             SessionIdSource::GeneratedFallback(_) | SessionIdSource::RecoveredAnchor(_) => "",
             _ => session.conversation_id.as_str(),
         };
         let owner = scoped_hash(&["kiro-refusal-v1", &key.key_id, scope]);
-        let mut checkpoints = book
-            .prefix_lengths(&owner, payload.messages.len())
-            .into_iter()
-            .peekable();
-        let mut fingerprint = Fingerprint(Sha256::new());
-        fingerprint.0.update(owner.as_bytes());
-        let mut hit = None;
-        for (index, message) in payload.messages.iter().enumerate() {
-            // Exclude only transient cache controls and provider signatures,
-            // never tool inputs, IDs, results, roles, or error flags.
-            serde_json::to_writer(&mut fingerprint, &message.role)?;
-            if let Some(blocks) = message.content.as_array() {
-                fingerprint.0.update(b"[");
-                for block in blocks {
-                    if let Some(object) = block.as_object() {
-                        fingerprint.0.update(b"{");
-                        for (key, value) in object {
-                            if key == "cache_control"
-                                || (key == "signature" && block["type"] == "thinking")
-                            {
-                                continue;
-                            }
-                            serde_json::to_writer(&mut fingerprint, key)?;
-                            fingerprint.0.update(b":");
-                            serde_json::to_writer(&mut fingerprint, value)?;
-                            fingerprint.0.update(b",");
-                        }
-                        fingerprint.0.update(b"}");
-                    } else {
-                        serde_json::to_writer(&mut fingerprint, block)?;
-                    }
-                    fingerprint.0.update(b",");
-                }
-                fingerprint.0.update(b"]");
-            } else {
-                serde_json::to_writer(&mut fingerprint, &message.content)?;
-            }
-            fingerprint.0.update(b"\n");
-            if checkpoints.next_if_eq(&(index + 1)).is_some()
-                && (index != 0 || !scope.is_empty())
-                && hit.is_none()
-            {
-                hit = book.history(&History {
-                    owner: owner.clone(),
-                    length: index + 1,
-                    digest: format!("{:x}", fingerprint.0.clone().finalize()),
-                });
-            }
-        }
-        let history = History {
-            owner,
-            length: payload.messages.len(),
-            digest: format!("{:x}", fingerprint.0.finalize()),
-        };
-        let hit = hit.or_else(|| book.history(&history));
+        let (history, hit) = match_history(book, owner, !scope.is_empty(), &payload.messages)?;
         let (mut results, mut errors, mut text) = (0, 0, false);
         if let Ok(range) = current_user_message_range(&payload.messages) {
             for m in &payload.messages[range] {
@@ -193,6 +282,8 @@ impl Turn {
         Ok((
             Arc::new(Self {
                 history,
+                scoped: !scope.is_empty(),
+                shape: request_usage::refusal_shape(),
                 key_name: key.key_name.clone(),
                 usage_id: request_usage::Receipts::capture().map(|r| r.owner),
                 current,
@@ -348,6 +439,12 @@ pub(in crate::provider) async fn observe(
         tool_results: turn.map_or(0, |t| t.results),
         tool_errors: turn.map_or(0, |t| t.errors),
         history_tag: turn.map(|t| t.history.digest.chars().take(16).collect()),
+        session_tag: turn
+            .filter(|t| t.scoped)
+            .map(|t| t.history.owner.chars().take(16).collect()),
+        tool_signature: turn.and_then(|t| t.shape.tool_signature.clone()),
+        tool_count: turn.and_then(|t| t.shape.tool_count),
+        input_images: turn.and_then(|t| t.shape.input_images),
         downstream_started: started,
         fallback_eligible: !started && turn.is_some_and(|t| t.eligible),
     };
@@ -365,4 +462,159 @@ pub(in crate::provider) async fn observe(
         }})
         .to_string(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use llm_access_kiro::scheduler::KiroRequestScheduler;
+
+    use super::*;
+    use crate::provider::request_usage::{RequestUsage, CURRENT};
+
+    async fn record(book: &Book, h: History) {
+        let t = now_millis();
+        let sample = Sample {
+            reason: Reason::Conversation,
+            account_name: "one".into(),
+            model: "test".into(),
+            key_name: None,
+            usage_id: Some("test-usage".into()),
+            observed_at_ms: t,
+            until_ms: t + WINDOW_MS,
+            scope: "inference".into(),
+            messages: h.length,
+            input_kind: "text".into(),
+            tool_results: 0,
+            tool_errors: 0,
+            downstream_started: false,
+            fallback_eligible: true,
+            history_tag: None,
+            session_tag: None,
+            tool_signature: None,
+            tool_count: None,
+            input_images: None,
+        };
+        assert!(book.record("account", Some(h), sample).await);
+    }
+    fn match_turn(
+        book: &Book,
+        v: &Value,
+        owner: &str,
+        scoped: bool,
+    ) -> (History, Option<HistoryHit>) {
+        let msgs: Vec<Message> = serde_json::from_value(v["messages"].clone()).expect("messages");
+        match_history(book, owner.into(), scoped, &msgs).expect("hash")
+    }
+    fn context() -> Arc<RequestUsage> {
+        RequestUsage::new(axum::http::Method::POST, axum::http::Uri::from_static("/v1/messages"))
+    }
+    #[tokio::test]
+    async fn refusal_prefix_survives_a_rolling_window_restart_and_text_block_changes() {
+        let temp = tempfile::tempdir().expect("isolated db");
+        let book = KiroRequestScheduler::new().refusals.clone();
+        book.open(
+            temp.path()
+                .canonicalize()
+                .expect("real temporary directory"),
+        )
+        .await
+        .expect("open");
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"original"}});
+        let mut early = vec![json!({"type":"text","text":"compare"})];
+        early.extend(vec![image.clone(); 10]);
+        let mut body = json!({"messages":[{"role":"user","content":early},
+            {"role":"assistant","content":"ready"},
+            {"role":"user","content":[{"type":"text","text":"same","cache_control":{"type":"ephemeral"}}]}]});
+        CURRENT
+            .scope(context(), async {
+                request_usage::remember_image_history(
+                    llm_access_handoff::ImageHistory::capture(&body).expect("capture"),
+                );
+                let (h, hit) = match_turn(&book, &body, "owner", true);
+                assert!(hit.is_none());
+                record(&book, h).await;
+            })
+            .await;
+        drop(book);
+        let book = KiroRequestScheduler::new().refusals.clone();
+        book.open(
+            temp.path()
+                .canonicalize()
+                .expect("real temporary directory"),
+        )
+        .await
+        .expect("reopen");
+        body["messages"][2]["content"] = json!("same");
+        body["messages"].as_array_mut().expect("messages").extend([
+            json!({"role":"assistant","content":[{"type":"tool_use","name":"view","id":"t","input":{}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[image]}]}),
+            json!({"role":"assistant","content":"reply"}),
+            json!({"role":"user","content":"next"}),
+        ]);
+        for changed in [true, false] {
+            let mut copy = body.clone();
+            if changed {
+                copy["messages"][0]["content"][1]["source"]["data"] = json!("different");
+            }
+            CURRENT
+                .scope(context(), async {
+                    let report = llm_access_kiro::anthropic::image_pruning::prune_with_original(
+                        &mut copy,
+                        500,
+                        100000,
+                        |raw| {
+                            request_usage::remember_image_history(
+                                llm_access_handoff::ImageHistory::capture(raw).expect("capture"),
+                            )
+                        },
+                    );
+                    assert_eq!(report.removed_images, 1);
+                    assert!(match_turn(&book, &copy, "other", true).1.is_none());
+                    let (_, hit) = match_turn(&book, &copy, "owner", true);
+                    assert_eq!(
+                        hit.map(|h| (h.matched, h.source)),
+                        (!changed).then_some((3, "original_images"))
+                    );
+                })
+                .await;
+        }
+        assert!(book.account("account").is_some());
+    }
+    #[tokio::test]
+    async fn refusal_prefix_keeps_arguments_results_and_anonymous_openings_isolated() {
+        let temp = tempfile::tempdir().expect("isolated db");
+        let book = KiroRequestScheduler::new().refusals.clone();
+        book.open(
+            temp.path()
+                .canonicalize()
+                .expect("real temporary directory"),
+        )
+        .await
+        .expect("open");
+        let mut body = json!({"messages":[{"role":"user","content":[{"type":"text","text":"hello","cache_control":{"type":"ephemeral"}}]}]});
+        record(&book, match_turn(&book, &body, "owner", false).0).await;
+        body["messages"][0]["content"] = json!("hello");
+        assert!(match_turn(&book, &body, "owner", false).1.is_some());
+        body["messages"].as_array_mut().expect("messages").extend([
+            json!({"role":"assistant","content":[{"type":"tool_use","id":"t","name":"search","input":{"cache_control":"data"}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"ready"}]}),
+        ]);
+        let (h, prior) = match_turn(&book, &body, "owner", false);
+        assert!(prior.is_none());
+        record(&book, h).await;
+        body["messages"][2]["content"][0]["cache_control"] = json!({"type":"ephemeral","ttl":"5m"});
+        assert_eq!(
+            match_turn(&book, &body, "owner", false).1.map(|h| h.source),
+            Some("normalized")
+        );
+        for (p, v) in [
+            ("/messages/1/content/0/input/cache_control", json!("changed")),
+            ("/messages/2/content/0/content", json!("changed")),
+            ("/messages/2/content/0/tool_use_id", json!("other")),
+        ] {
+            let mut wire = body.clone();
+            *wire.pointer_mut(p).expect("path") = v;
+            assert!(match_turn(&book, &wire, "owner", false).1.is_none());
+        }
+    }
 }

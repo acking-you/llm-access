@@ -1877,7 +1877,7 @@ async fn dispatch_kiro_inner(
                 "Could not validate Kiro conversation history",
             ));
         };
-        if let Some(hold) = held {
+        if let Some(hit) = held {
             let attempt = automatic.as_ref().filter(|_| eligible).map(|request| {
                 super::kiro_policy::KiroRefusalAttempt {
                     id: request.planned_ids.lock()[request.chain.attempt].clone(),
@@ -1887,7 +1887,9 @@ async fn dispatch_kiro_inner(
             merge_routing_diagnostics_json(
                 &mut usage_meta,
                 &serde_json::json!({"kiro_refusal_guard":{
-                    "action":"history_skip","prior":hold,"sent":false,"fallback_eligible":eligible
+                    "action":"history_skip","prior":hit.hold,"sent":false,"fallback_eligible":eligible,
+                    "history_match":{"source":hit.source,"matched_messages":hit.matched,
+                        "messages":thinking_guard_payload.messages.len()}
                 }})
                 .to_string(),
             );

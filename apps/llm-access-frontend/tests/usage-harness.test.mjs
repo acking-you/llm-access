@@ -262,6 +262,8 @@ test("full custom contracts admit unknown callers without inferring identity or 
   assert.equal(info.native.custom,18);
   assert.equal(info.native.restored,4);
   assert.equal(info.native.customRestored,3);
+  assert.equal(info.native.clientSearch,false);
+  assert.equal(readHarness({harness:{...harness,kiro_tools:{...plan,client_web_search:true}}}).native.clientSearch,true);
   assert.equal(pageToolMappings([{info,eventId:"event"}]).groups[0].custom,18);
   assert.doesNotMatch(JSON.stringify(info), /not-displayable/);
   for (const edit of [{blocked:true},{kiro_custom:0},{kiro_custom:21},{kiro_custom:1},{kiro_custom:"18"},

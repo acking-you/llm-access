@@ -125,3 +125,20 @@ test("separate session matches, visible summaries and relay timing from signed o
   const rejected = recoveryInfo({ ...input, stage: "P3", status: "failed", failure: "unverified_fork" });
   assert.match(rejected.failure, /未提交增量/);
 });
+
+test("tool matching distinguishes checked peer failures from local issuer conflicts", () => {
+  const failure = { ...receipt, status:"failed", stage:"P3", failure:"invalid_batch",
+    acknowledged_ms:null, transfer:{tool_match_failure:"parent_mismatch"} };
+  assert.equal(recoveryInfo(failure).beforePreparation, true);
+  assert.equal(recoveryInfo(failure).cli, "未提交");
+  const prepared = recoveryInfo({...failure,transfer:{...failure.transfer,submitted_ms:123}});
+  assert.equal(prepared.beforePreparation,false);
+  assert.equal(prepared.cli,"已提交");
+  assert.equal(recoveryInfo(failure).mismatch, "裁剪前的历史指纹不一致");
+  assert.equal(recoveryInfo({...failure,receipt_verified:false}).mismatch, "");
+  assert.equal(recoveryInfo({...failure,transfer:{tool_match_failure:"never show private text"}}).mismatch,"");
+  const local = {...failure,sent_to_liftgate:false,receipt_verified:false,failure:"scope_conflict",
+    tool_match_failure:"arguments_changed"};
+  assert.equal(recoveryInfo(local).mismatch,"工具名或参数与实际发出时不一致");
+  assert.equal(recoveryInfo({...local,stage:"P0",status:"completed"}).mismatch,"");
+});

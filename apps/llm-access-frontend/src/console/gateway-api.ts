@@ -183,8 +183,8 @@ export const gatewayApi = {
   },
   kiroRefusals: (signal: AbortSignal) => request<import("./kiro-refusals").RefusalPage>(
     "/admin/kiro-gateway/refusals", { signal }),
-  kiroSecurityBrief: (query: SecurityQuery, signal: AbortSignal) => request<SecurityBrief>(
-    "/admin/kiro-gateway/security-brief" + queryString({ ...query, limit: 12 }), { signal }),
+  kiroSecurityBrief: (query: SecurityQuery, signal: AbortSignal, limit = 12) => request<SecurityBrief>(
+    "/admin/kiro-gateway/security-brief" + queryString({ ...query, limit }), { signal }),
   claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(
     "/admin/kiro-gateway/claude-access?limit=200&offset=" + offset, { signal }),
   checkClaudeAccess: (accounts: string[], signal: AbortSignal) => request<CheckPage>(

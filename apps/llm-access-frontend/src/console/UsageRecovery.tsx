@@ -60,7 +60,7 @@ function Facts({ data }: { data: Recovery }) {
         <Metric name="工具调用 / 结果">{amount(row.calls)} / {amount(row.results)}</Metric>
         <Metric name="估算 Token">{amount(row.estimated_tokens)}</Metric>
       </>}
-      {hasTransfer && <>
+      {hasTransfer && !data.beforePreparation && <>
         <Metric name="规范化输入 / 上限">{exact(t.normalized_bytes)} / {exact(t.input_limit)}</Metric>
         <Metric name={submitted ? "CLI 提示词" : "准备的提示词"}>{exact(t.prompt_bytes)}</Metric>
         <Metric name="加载耗时">{formatDuration(row.elapsed_ms)}</Metric>
@@ -94,7 +94,7 @@ function Facts({ data }: { data: Recovery }) {
         {Number(t.optimized) > 0 && <Pill tone="info">无损优化 {amount(t.optimized)} 张</Pill>}
         <span className="lg-rc-note">{trimCause ? trimCause + "超限 · " : ""}上限 {countSize(t.image_count_limit, t.image_bytes_limit)}
           {removed && " · 从最早的历史图片开始移除，原始请求不变"}</span>
-      </> : <span>无附件</span>}
+      </> : <span>{data.beforePreparation ? "尚未检查 · 续接校验未通过" : "无附件"}</span>}
     </div>}
   </>;
 }
@@ -148,7 +148,7 @@ function Panel({ snapshot, onOpenEvent }: { snapshot: Recovery; onOpenEvent: Ope
       {Number(transfer.input_limit) > 0 && <> · {size(transfer.normalized_bytes)} / {size(transfer.input_limit)}</>}
       {removed && <> · 裁剪 {amount(transfer.removed)} 张历史图片</>}
     </div>}
-    {snapshot.failure && <div className="lg-rc-problem">{snapshot.failed ? "回退原因" : "状态说明"} · {snapshot.failure}</div>}
+    {snapshot.failure && <div className="lg-rc-problem">{snapshot.mismatch ? (snapshot.verified ? "Liftgate 会话未匹配" : "网关归属校验未通过") : snapshot.failed ? "回退原因" : "状态说明"} · {snapshot.failure}</div>}
     <details className="lg-rc-details" open={snapshot.imported || snapshot.failed || removed ||
       (snapshot.verified && (transfer.usage_shared === true || Number(transfer.pruned_prefix_images) > 0))}>
       <summary>提交、用量、导入与附件明细</summary>

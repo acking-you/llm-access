@@ -173,7 +173,7 @@ impl ToolStream {
                     .bindings
                     .iter()
                     .any(|binding| binding.target == event.name)
-                && !plan.client.iter().any(|tool| tool.wire == event.name)
+                && !plan.client.iter().any(|tool| tool.target() == event.name)
             {
                 if !event.stop {
                     self.passthrough = Some((id.clone(), event.name.clone()));
@@ -218,11 +218,12 @@ impl ToolStream {
                 next.input = serde_json::to_string(&obj).map_err(|_| "argument_json")?;
                 next.name.clone_from(&binding.wire);
                 restored.push(binding);
-            } else if let Some(tool) = plan.client.iter().find(|client| client.wire == next.name) {
+            } else if let Some(tool) = plan.client.iter().find(|client| client.target() == next.name) {
                 let args = Value::Object(object(&next.input)?);
                 if !tool.accepts(&args) {
                     return Err("argument_shape");
                 }
+                next.name.clone_from(&tool.wire);
                 custom += 1;
             }
             ready.push(next);

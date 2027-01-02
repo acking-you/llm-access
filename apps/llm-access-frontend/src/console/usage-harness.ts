@@ -370,7 +370,7 @@ function nativeReceipt(value: unknown, expectedCustom: number) {
   });
   const failure = raw.failure == null ? "" : labelFor(nativeErrors, raw.failure) || "返回格式异常";
   return { total, mapped, bindings, skipped, restored: count(raw.restored) + customRestored, failure,
-    ...(custom ? { custom, customRestored } : {}) };
+    ...(custom ? { custom, customRestored, clientSearch: raw.client_web_search === true } : {}) };
 }
 
 export function readHarness(diagnostics: JsonObject) {

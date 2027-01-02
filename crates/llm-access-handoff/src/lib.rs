@@ -5,7 +5,7 @@ mod observe;
 mod origin;
 
 use http::HeaderValue;
-pub use image_history::ImageHistory;
+pub use image_history::{ephemeral_marker, message_fingerprint, plain_text, Content, ImageHistory};
 pub use llm_access_valkey::RequestCacheConfig;
 pub use observe::{Observations, ToolReply};
 pub use origin::{Issuer, Ledger};
@@ -61,6 +61,7 @@ fn usage_id(value: &str) -> bool {
 /// Usage.
 pub struct Link {
     data: Value,
+    mismatch: Option<&'static str>,
 }
 
 impl Link {
@@ -112,6 +113,9 @@ impl Link {
         let mut data = self.data.clone();
         if let Some(obj) = data.as_object_mut() {
             obj.remove("scope");
+        }
+        if let Some(reason) = self.mismatch {
+            data["tool_match_failure"] = json!(reason);
         }
         data["instance"] = json!("claude-code");
         data["model"] = json!(model);
@@ -278,6 +282,13 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
             return None;
         }
         let mut transfer = json!({"trigger":t.get("trigger")});
+        // Keep an otherwise valid receipt if a newer peer adds a reason.
+        // Never copy free-form upstream diagnostics into Usage.
+        if let Some(code) = t.get("tool_match_failure").filter(|v| allowed(v, &[
+            "no_waiter", "model_changed", "instructions_changed", "response_mismatch", "prefix_changed", "proof_missing", "issuer_mismatch", "parent_mismatch", "history_length", "batch_changed", "not_results_only", "image_count", "duplicate_result", "incomplete_batch", "ambiguous_turn"
+        ])) {
+            transfer["tool_match_failure"] = code.clone();
+        }
         let tags: &[(&str, &[&str])] = &[
             ("method", &[
                 "direct",

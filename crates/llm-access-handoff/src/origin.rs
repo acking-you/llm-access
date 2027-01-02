@@ -292,7 +292,7 @@ impl Ledger {
         })))
     }
 
-    async fn lookup(&self, ids: &[String]) -> Result<BTreeMap<String, Proof>, ()> {
+    async fn lookup(&self, ids: &[String]) -> Result<BTreeMap<String, Proof>, &'static str> {
         let mut found: BTreeMap<_, _> = {
             let mut book = self.0.local.lock();
             book.prune(0);
@@ -305,18 +305,18 @@ impl Ledger {
             // process last observed the id. A local hit alone cannot clear it.
             let records = tokio::time::timeout(IO_TIMEOUT, cache.load(ids))
                 .await
-                .map_err(|_| ())?
-                .map_err(|_| ())?;
+                .map_err(|_| "ledger_unavailable")?
+                .map_err(|_| "ledger_unavailable")?;
             for (key, value) in ids.iter().zip(records) {
                 let Some(raw) = value else {
                     continue;
                 };
                 if raw.len() > 1024 || raw == "!" {
-                    return Err(());
+                    return Err("issuer_conflict");
                 }
-                let record: Proof = serde_json::from_str(&raw).map_err(|_| ())?;
+                let record: Proof = serde_json::from_str(&raw).map_err(|_| "ledger_unavailable")?;
                 if !record.valid() || found.get(key).is_some_and(|p| p != &record) {
-                    return Err(());
+                    return Err("issuer_conflict");
                 }
                 found.insert(key.clone(), record);
             }
@@ -345,60 +345,59 @@ impl Ledger {
         }
     }
 
-    async fn resolve(&self, c: &mut Context) -> (&'static str, Option<Proof>) {
+    async fn resolve(&self, c: &mut Context) -> Result<Option<Proof>, &'static str> {
+        if c.invalid {
+            return Err("invalid_batch_shape");
+        }
         let mut ids = c.ids.clone();
         if let Some(previous) = &c.previous {
             ids.push(previous.clone());
         }
-        let found = self.lookup(&ids).await;
-        let mut ownership = if c.invalid || found.is_err() { "conflict" } else { "self_contained" };
-        let found = found.unwrap_or_default();
-        let mut source = None::<&Proof>;
-        if ownership != "conflict" {
-            if let Some(prior) = c.previous.as_ref().and_then(|id| found.get(id)) {
-                if prior.conflict || prior.principal != c.principal {
-                    ownership = "conflict";
-                } else {
-                    c.scope.clone_from(&prior.scope);
-                    source = Some(prior);
-                    ownership = "verified";
-                }
+        let found = self.lookup(&ids).await?;
+        let validate = |record: &Proof| {
+            if record.conflict {
+                Err("issuer_conflict")
+            } else if record.principal != c.principal {
+                Err("principal_mismatch")
+            } else {
+                Ok(())
             }
-            let mut unknown = 0;
-            for id in &c.ids {
-                let Some(record) = found.get(id) else {
-                    unknown += 1;
-                    continue;
-                };
-                if record.conflict
-                    || record.principal != c.principal
-                    || record.scope != c.scope
-                    || (c.previous.is_none() && c.signatures.get(id) != record.args.as_ref())
-                    || c.signatures
-                        .get(id)
-                        .is_some_and(|sig| Some(sig) != record.args.as_ref())
-                {
-                    ownership = "conflict";
-                    break;
-                }
-                if source.is_some_and(|prev| {
-                    prev.usage != record.usage
-                        || prev.source != record.source
-                        || prev.model != record.model
-                }) {
-                    ownership = "mixed";
-                    break;
-                }
-                source = Some(record);
-                if ownership != "conflict" {
-                    ownership = "verified";
-                }
-            }
-            if unknown > 0 && source.is_some() && ownership != "conflict" {
-                ownership = "mixed";
-            }
+        };
+        let mut source = c.previous.as_ref().and_then(|id| found.get(id));
+        if let Some(prior) = source {
+            validate(prior)?;
+            c.scope.clone_from(&prior.scope);
         }
-        (ownership, source.filter(|_| ownership == "verified").cloned())
+        let mut unknown = false;
+        for id in &c.ids {
+            let Some(record) = found.get(id) else {
+                unknown = true;
+                continue;
+            };
+            validate(record)?;
+            if record.scope != c.scope {
+                return Err("anchor_changed");
+            }
+            match c.signatures.get(id) {
+                None if c.previous.is_none() && record.args.is_some() => {
+                    return Err("missing_call")
+                },
+                Some(sig) if Some(sig) != record.args.as_ref() => return Err("arguments_changed"),
+                _ => {},
+            }
+            if source.is_some_and(|prev| {
+                prev.usage != record.usage
+                    || prev.source != record.source
+                    || prev.model != record.model
+            }) {
+                return Err("mixed_batch");
+            }
+            source = Some(record);
+        }
+        if unknown && source.is_some() {
+            return Err("mixed_batch");
+        }
+        Ok(source.cloned())
     }
 
     /// A previous model response is eligible for an incremental content
@@ -419,7 +418,7 @@ impl Ledger {
         {
             return None;
         }
-        let (_, parent) = self.resolve(&mut c).await;
+        let parent = self.resolve(&mut c).await.ok()?;
         parent.filter(|p| p.source == "liftgate").map(|p| p.usage)
     }
 
@@ -435,7 +434,12 @@ impl Ledger {
     ) -> crate::Link {
         let mut c = Context::make(key, headers, body);
         let empty = c.ids.is_empty() && c.previous.is_none();
-        let (ownership, origin) = self.resolve(&mut c).await;
+        let (ownership, origin, mismatch) = match self.resolve(&mut c).await {
+            Ok(Some(origin)) => ("verified", Some(origin), None),
+            Ok(None) => ("self_contained", None, None),
+            Err("mixed_batch") => ("mixed", None, Some("mixed_batch")),
+            Err(reason) => ("conflict", None, Some(reason)),
+        };
         let trusted = origin.as_ref();
         let data = json!({
             "id":uuid::Uuid::new_v4().simple().to_string(),"usage_id":usage,
@@ -447,6 +451,7 @@ impl Ledger {
         });
         crate::Link {
             data,
+            mismatch,
         }
     }
 }

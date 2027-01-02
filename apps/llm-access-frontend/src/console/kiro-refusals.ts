@@ -6,6 +6,7 @@ export type RefusalSample = RefusalHold & {
   account_name: string; key_name: string | null; model: string; observed_at_ms: number;
   scope: string; messages: number; input_kind: string; tool_results: number; tool_errors: number;
   history_tag: string | null; downstream_started: boolean; fallback_eligible: boolean;
+  session_tag?: string; tool_signature?: string; tool_count?: number; input_images?: number;
 };
 export type RefusalPage = {
   enabled: boolean; active_accounts: number; active_histories: number; total: number;

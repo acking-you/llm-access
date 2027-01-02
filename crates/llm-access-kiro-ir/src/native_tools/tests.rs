@@ -898,6 +898,51 @@ fn custom_only_call_keeps_original_constraints_and_rejects_malformed_arguments()
 }
 
 #[test]
+fn client_search_in_a_larger_catalog_round_trips_the_complete_contract() {
+    for (size, pos, nrequired, fields) in [(12, 11, 2, 7), (20, 16, 1, 2)] {
+        let mut tools = (0..size)
+            .map(|i| decl(&format!("custom_{i}"), "arg"))
+            .collect::<Vec<_>>();
+        let mut search = decl("web_search", "query scope lang size topic area date");
+        let schema = &mut search.tool_specification.input_schema.json;
+        let keys = ["query", "scope", "lang", "size", "topic", "area", "date"];
+        schema["properties"]
+            .as_object_mut()
+            .expect("schema")
+            .retain(|k, _| keys[..fields].contains(&k.as_str()));
+        schema["required"] = json!(&keys[..nrequired]);
+        tools[pos - 1] = search;
+        let raw = direct(&tools);
+        let checked = VerifiedCatalog::verify_with_client_functions(
+            &raw,
+            size,
+            None,
+            std::convert::identity,
+            |_| {},
+        )
+        .expect("complete client declarations");
+        let mut request = ir(tools);
+        let bridge = checked
+            .bind(&mut request, &Default::default(), None)
+            .expect("round trip");
+        let alias = bridge.alias("web_search").expect("client alias");
+        let input = if nrequired == 1 {
+            r#"{"query":"abc"}"#
+        } else {
+            r#"{"query":"abc","scope":"example"}"#
+        };
+        let restored = ToolStream::new(&bridge)
+            .push(&call("t", alias, input, true))
+            .expect("arguments");
+        assert_eq!(restored[0].name, "web_search");
+        assert_eq!(
+            serde_json::from_str::<Value>(&restored[0].input).expect("json"),
+            serde_json::from_str::<Value>(input).expect("json")
+        );
+    }
+}
+
+#[test]
 fn a_custom_mapping_cannot_mask_a_collision_or_broken_contract() {
     let verify = |raw: &Value| {
         VerifiedCatalog::verify_with_client_functions(
@@ -921,6 +966,36 @@ fn a_custom_mapping_cannot_mask_a_collision_or_broken_contract() {
         verify(&direct(&[decl("extension", "q"), decl("EXTENSION", "x")])),
         Some("collision")
     );
+    let mut search = ir(vec![decl("web_search", "query"), decl("extension", "q")]);
+    let mut raw_search = direct(&search.tools);
+    let proof = VerifiedCatalog::verify_with_client_functions(
+        &raw_search,
+        2,
+        None,
+        std::convert::identity,
+        |_| {},
+    )
+    .expect("client search is unambiguous");
+    let bridge = proof
+        .bind(&mut search, &Default::default(), None)
+        .expect("bound client search");
+    let alias = bridge.alias("web_search").expect("dedicated alias");
+    assert_eq!(search.tools[0].tool_specification.name, alias);
+    assert_ne!(alias, "web_search");
+    assert_eq!(bridge.receipt().expect("report")["client_web_search"], true);
+    let restored = ToolStream::new(&bridge)
+        .push(&call("t", alias, r#"{"query":"example"}"#, true))
+        .expect("valid client search");
+    assert_eq!(restored[0].name, "web_search");
+    assert_eq!(restored[0].tool_use_id, "t");
+    for (name, args) in [("web_search", r#"{"query":"x"}"#), (alias, r#"{"query":1}"#)] {
+        assert!(ToolStream::new(&bridge)
+            .push(&call("t", name, args, true))
+            .is_err());
+    }
+    assert!(verify(&direct(&[decl("web_search", "query"), decl(alias, "value")])).is_some());
+    raw_search["tools"][0]["allowed_domains"] = json!(["example.com"]);
+    assert_eq!(verify(&raw_search), Some("reserved"));
     let mut raw = direct(&[decl("extension", "q")]);
     raw["tools"][0]["type"] = json!("web_search_20250305");
     assert_eq!(verify(&raw), Some("declarations"));

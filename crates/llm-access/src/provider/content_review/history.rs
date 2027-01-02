@@ -109,14 +109,7 @@ pub(in crate::provider) fn normalize_markers(messages: &mut [Value]) {
             .flatten()
         {
             let Some(map) = part.as_object_mut() else { continue };
-            if map
-                .get("cache_control")
-                .and_then(Value::as_object)
-                .is_some_and(|control| {
-                    control.get("type").and_then(Value::as_str) == Some("ephemeral")
-                        && control.keys().all(|k| k == "type" || k == "ttl")
-                        && control.get("ttl").is_none_or(|v| v == "5m" || v == "1h")
-                })
+            if map.get("cache_control").is_some_and(llm_access_handoff::ephemeral_marker)
             {
                 map.remove("cache_control");
             }
@@ -184,7 +177,7 @@ impl Check<'_> {
         } else {
             let parent = self
                 .ledger
-                .verified_liftgate_parent(key, self.headers, &wire)
+                .verified_liftgate_parent(key, &super::super::request_usage::handoff_headers(self.headers), &wire)
                 .await;
             parent.and_then(|id| {
                 let mut cache = self.history.0.lock();

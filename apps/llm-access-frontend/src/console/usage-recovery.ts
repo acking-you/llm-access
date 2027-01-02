@@ -77,6 +77,34 @@ function label(value: unknown) {
   return typeof value === "string" && /^[\w./:+@ -]{1,128}$/.test(value) ? value : "";
 }
 
+const gatewayMismatches = {
+  invalid_batch_shape: "历史里有重复、缺失或无法验证的工具调用",
+  ledger_unavailable: "工具归属记录暂时无法读取",
+  issuer_conflict: "同一调用标识存在冲突记录",
+  principal_mismatch: "密钥、项目或会话归属发生变化",
+  anchor_changed: "首条用户消息与发起工具调用时不一致",
+  arguments_changed: "工具名或参数与实际发出时不一致",
+  missing_call: "当前历史缺少配对的工具调用",
+  mixed_batch: "工具结果来自不同批次，或部分归属未确认",
+};
+const peerMismatches = {
+  no_waiter: "当前会话没有匹配的待回传工具",
+  model_changed: "目标模型已变化",
+  instructions_changed: "会话指令已变化",
+  response_mismatch: "上一条响应未匹配",
+  prefix_changed: "会话历史前缀不一致",
+  proof_missing: "缺少裁剪前的历史校验信息",
+  issuer_mismatch: "未验证原工具调用的来源",
+  parent_mismatch: "裁剪前的历史指纹不一致",
+  history_length: "历史轮数或新增消息数不符",
+  batch_changed: "工具名称、参数或调用 ID 不符",
+  not_results_only: "工具回传混入了其他内容",
+  image_count: "图片数量与裁剪记录不符",
+  duplicate_result: "同一个工具结果重复回传",
+  incomplete_batch: "工具结果与待回传批次不完整匹配",
+  ambiguous_turn: "多个等待中的会话同时匹配",
+};
+
 export function recoveryInfo(value: unknown) {
   const row = object(value);
   if (row.instance !== "claude-code" || typeof row.id !== "string" || !/^[a-f0-9]{32}$/.test(row.id)) return null;
@@ -108,7 +136,10 @@ export function recoveryInfo(value: unknown) {
   const summaryTime = latency("公开摘要", transfer.first_summary_ms, transfer.relay_summary_ms);
   const textTime = latency(bodySource, transfer.first_text_ms, transfer.relay_text_ms);
   const publicSummary = summaryTime || (method && row.status === "completed" ? "未收到公开摘要" : "—");
-  const failure = named(reasons, row.fallback_reason, "") || named(reasons, row.failure, "");
+  const mismatch = !failed ? "" : verified && row.failure === "invalid_batch"
+    ? named(peerMismatches, transfer.tool_match_failure, "")
+    : !sent ? named(gatewayMismatches, row.tool_match_failure, "") : "";
+  const failure = mismatch || named(reasons, row.fallback_reason, "") || named(reasons, row.failure, "");
   const tone: Tone = failed ? "warning" : !verified || row.status === "loading" || (imported && !confirmed)
     ? "neutral" : row.status === "completed" ? "success" : "info";
   const source = [named(sources, row.source), label(row.source_model)].filter(Boolean).join(" · ");
@@ -117,12 +148,16 @@ export function recoveryInfo(value: unknown) {
   const fileState = named(files, row.files);
   const terminal = verified ? object(transfer.terminal) : {};
   const issue = named(reasons, terminal.issue, "");
+  // A typed waiter rejection happens before input preparation. Default
+  // zero counters in this receipt say nothing about the caller’s images.
+  const beforePreparation = verified && !!mismatch && !submitted && !acknowledged &&
+    terminal.enter_sent !== true && !(Number(transfer.normalized_bytes) > 0);
   const cli = verified && transfer.method === "live_tool" && acknowledged ? "工具结果已交付" : submitted ? "已提交" : terminal.enter_sent === true ? "已回车，确认缺失"
-    : !sent || (verified && failed && (terminal.enter_sent === false || Number(transfer.prompt_bytes) === 0)) ? "未提交" : "提交未确认";
+    : beforePreparation || !sent || (verified && failed && (terminal.enter_sent === false || Number(transfer.prompt_bytes) === 0)) ? "未提交" : "提交未确认";
   const detailPath = sent && usage ? "/admin/llm-gateway/liftgate-recoveries/" + row.id + "?usage_id=" + usage : "";
   const loading = !imported ? "" : confirmed ? "完整加载" : failed ? "未完整加载" : "加载待确认";
-  return { id: row.id, usage, sourceId, detailPath, stage, via, failed, status, trigger, failure, tone, source, target, trimCause,
-    method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
+  return { id: row.id, usage, sourceId, detailPath, stage, via, failed, status, trigger, failure, mismatch, tone, source, target, trimCause,
+    beforePreparation, method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
 }
 
 // Attach a late sample only to its original verified pair. Do not mutate the

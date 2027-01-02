@@ -76,3 +76,68 @@ async fn only_one_verified_complete_fork_can_claim_a_pending_tool_batch() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn rolling_image_and_internal_kiro_session_use_the_same_client_issuer() {
+    use axum::{body::Body, http::Request};
+    use llm_access_handoff::ImageHistory;
+
+    use crate::provider::request_usage::{self, RequestUsage, CURRENT};
+    let client = |id: &str| {
+        Request::builder()
+            .header("x-session-id", id)
+            .header("x-project-id", "project")
+            .body(Body::empty())
+            .expect("valid fixture")
+    };
+    let mut routed = client("original").headers().clone();
+    routed.insert("x-kiro-conversation-id", "internal".parse().expect("valid fixture"));
+    let session = || RequestUsage::from_request(&client("original"));
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}});
+    let mut images = vec![json!({"type":"text","text":"compare"})];
+    images.extend(vec![image.clone(); 10]);
+    let first = json!({"model":MODEL,"system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
+        "messages":[{"role":"user","content":images},{"role":"assistant","content":"ok"},
+        {"role":"user","content":[{"type":"text","text":"go","cache_control":{"type":"ephemeral"}}]}]});
+    let assistant = json!({"role":"assistant","content":[{"type":"tool_use","id":"toolu_lookup","name":"lookup","input":{"file":"a"}}]});
+    super::super::with_fixture("http://127.0.0.1:1", async {
+        let node=service().expect("valid fixture");
+        CURRENT.scope(session(),async {
+            request_usage::remember_image_history(ImageHistory::capture(&first).expect("valid fixture"));
+            let mut seen=Observations::default();
+            seen.observe(&assistant);
+            let reply=seen.tool_reply().expect("valid fixture");
+            let issuer=request_usage::handoff_headers(&routed);
+            assert!(!issuer.contains_key("x-kiro-conversation-id"));
+            node.ledger.issuer("key",&issuer,&first).await.commit(seen,"liftgate",Some(MODEL),USAGE);
+            node.affinity.prepare(&serde_json::to_vec(&first).expect("valid fixture"),"/v1/messages",MODEL)
+                .expect("valid fixture").seal(USAGE,"anonymous",reply);
+        }).await;
+        let mut next=first.clone();
+        next["system"]=json!("rules");
+        next["messages"][2]["content"]=json!("go");
+        next["messages"].as_array_mut().expect("valid fixture").extend([assistant,json!({"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"toolu_lookup","content":[image],"cache_control":{"type":"ephemeral"}}]})]);
+        for variant in ["tamper","different_client","same"]{
+            let mut wire=next.clone();
+            let mut h=routed.clone();
+            if variant=="tamper" {wire["messages"][0]["content"][1]["source"]["data"]=json!("changed");}
+            let ctx=if variant=="different_client" {
+                h.insert("x-session-id","other".parse().expect("valid fixture"));
+                RequestUsage::from_request(&client("other"))
+            }else{session()};
+            let claim=CURRENT.scope(ctx,async{
+                let r=llm_access_kiro::anthropic::image_pruning::prune_with_original(&mut wire,100,100000,|body|
+                    request_usage::remember_image_history(ImageHistory::capture(body).expect("valid fixture")));
+                assert_eq!((r.input_images,r.retained_images),(11,10));
+                Continuation::claim("key",&h,&wire,&[]).await
+            }).await;
+            assert_eq!(claim.is_some(),variant=="same","{variant}");
+        }
+        assert_eq!(routed["x-kiro-conversation-id"],"internal");
+        let explicit=Request::builder().header("x-kiro-conversation-id","client").body(Body::empty()).expect("valid fixture");
+        CURRENT.scope(RequestUsage::from_request(&explicit),async{
+            assert_eq!(request_usage::handoff_headers(&routed)["x-kiro-conversation-id"],"client");
+        }).await;
+    }).await;
+}

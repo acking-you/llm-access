@@ -5,8 +5,42 @@ use std::{collections::HashSet, fmt};
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-pub(super) fn valid(input: &str) -> bool {
-    input.trim_start().starts_with('{') && serde_json::from_str::<Checked>(input).is_ok()
+/// Some producers encode the final argument string twice. Peel at most one
+/// extra JSON string envelope, only after the complete stream was confirmed.
+/// No empty defaults, repairs or partial execution. Never include wire bytes
+/// in an error, even if the JSON decoder returns a detailed message.
+pub(super) fn validate(input: &mut String) -> anyhow::Result<()> {
+    let bad = |reason| {
+        anyhow::anyhow!(
+            "CreateResponse function arguments are not an unambiguous JSON object ({reason})"
+        )
+    };
+    let unwrapped = if input.trim_start().starts_with('"') {
+        Some(serde_json::from_str::<String>(input).map_err(|_| bad("invalid_string"))?)
+    } else {
+        None
+    };
+    let value = unwrapped.as_deref().unwrap_or(input).trim();
+    if value.is_empty() {
+        return Err(bad("missing"));
+    }
+    if !value.starts_with('{') {
+        return Err(bad("not_object"));
+    }
+    if let Err(err) = serde_json::from_str::<Checked>(value) {
+        let reason = if err.is_eof() {
+            "incomplete"
+        } else if err.is_data() {
+            "duplicate_or_budget"
+        } else {
+            "invalid_json"
+        };
+        return Err(bad(reason));
+    }
+    if let Some(valid) = unwrapped {
+        *input = valid;
+    }
+    Ok(())
 }
 
 struct Checked;
@@ -58,6 +92,7 @@ impl<'de> Visitor<'de> for Checked {
 
 #[test]
 fn validates_json_object_keys_in_nested_arrays_after_unescaping() {
+    let valid = |s: &str| validate(&mut s.to_string()).is_ok();
     for input in [
         r#"{"a":1,"a":2}"#,
         r#"{"data":[{"x":1,"\u0078":2}]}"#,
@@ -69,4 +104,25 @@ fn validates_json_object_keys_in_nested_arrays_after_unescaping() {
         assert_eq!(valid(input), input == "{}");
     }
     assert!(valid(r#"{"a":[{"a":"文本"},{"a":null},true,1,2.0,-3]}"#));
+}
+
+#[test]
+fn only_one_complete_json_envelope_can_be_unwrapped() {
+    let raw = r#"{"path":"文档","s":"{\"a\":1}"}"#;
+    let encode = |s: &str| serde_json::to_string(s).expect("JSON string");
+    let mut wire = encode(raw);
+    validate(&mut wire).expect("one unambiguous object");
+    assert_eq!(wire, raw);
+    for mut value in [
+        encode(&encode(raw)),
+        encode("[]"),
+        encode(r#"{"q":1,"q":2}"#),
+        encode(r#"{"partial":"#),
+        encode(r#"{"safe":true}{}"#),
+        String::new(),
+    ] {
+        let original = value.clone();
+        assert!(validate(&mut value).is_err());
+        assert_eq!(value, original);
+    }
 }

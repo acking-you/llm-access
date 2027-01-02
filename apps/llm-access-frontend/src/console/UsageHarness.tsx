@@ -48,7 +48,8 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
         </li>)}
       </ul>}
       {plan.custom && <div className="harness-tools-retained">
-        自定义调用已校验 {plan.customRestored} 次，执行交由客户端确认。此处仅记录数量。
+        自定义调用已校验 {plan.customRestored} 次，执行交由客户端确认。
+        {plan.clientSearch && <span>客户端 web_search 使用独立别名，返回时还原名称。</span>}
       </div>}
       {!plan.custom && plan.total > plan.mapped && <div className="harness-tools-retained">
         保留原样 {plan.total - plan.mapped} 个{plan.skipped.length > 0 && " · " + plan.skipped.join(" · ")}
