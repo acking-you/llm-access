@@ -503,3 +503,115 @@ fn streamed_tool_reply_binds_order_text_and_summary_without_retainable_content()
     seen.observe(&json!({"type":"error"}));
     assert!(seen.tool_reply().is_none());
 }
+
+#[tokio::test]
+async fn bash_history_recovers_only_an_observed_primary_directory_prefix() {
+    let model = "claude-sonnet-5-5";
+    let h = headers();
+    let request = json!({"model":model,"messages":[
+        {"role":"user","content":"private request"},
+        {"role":"system","content":[{"type":"text","text":"<env>\n - Primary working directory: /example/project\n</env>"}]}
+    ]});
+    let command = "cd /example/project && printf test";
+    let call = json!({"type":"tool_use","name":"Bash","id":"toolu_fixture","input":{"command":command,"description":"fixture"}});
+    let mut wire = request.clone();
+    wire["messages"].as_array_mut().expect("array").extend([
+        json!({"role":"assistant","content":[call]}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fixture","content":"test"}]}),
+        json!({"role":"system","content":"recent instruction"})
+    ]);
+    let mut echoed = wire.clone();
+    echoed["messages"][2]["content"][0]["input"]["command"] = json!("printf test");
+    let raw = serde_json::to_vec(&echoed).expect("json");
+    for source in ["kiro", "grok", "liftgate"] {
+        let ledger = Ledger::default();
+        let mut outgoing = Observations::default();
+        outgoing.observe(&json!({"id":"msg_x","content":[call]}));
+        ledger
+            .issuer("k", &h, &request)
+            .await
+            .commit(outgoing, source, Some(model), PRIOR);
+        let mut link = ledger.link("k", &h, &echoed, CURRENT, model).await;
+        assert!(link.header().is_none());
+        if source != "liftgate" {
+            assert!(link.restore_history(&echoed, &raw).is_none());
+            assert!(link.denial().is_some());
+            continue;
+        }
+        let parent = ledger.liftgate_routing_parent("k", &h, &echoed).await;
+        assert_eq!(parent.as_deref(), Some(PRIOR));
+        assert!(ledger
+            .verified_liftgate_parent("k", &h, &echoed)
+            .await
+            .is_none());
+        assert_eq!(
+            ledger
+                .verified_liftgate_parent("k", &h, &wire)
+                .await
+                .as_deref(),
+            Some(PRIOR)
+        );
+        let sent = link.restore_history(&echoed, &raw).expect("original");
+        assert_eq!(serde_json::from_slice::<Value>(&sent).expect("valid"), wire);
+        assert_eq!(serde_json::to_vec(&echoed).expect("client unchanged"), raw);
+        assert_eq!(link.pending(model, PROTOCOL)["restored_directory_echoes"], 1);
+        assert!(!link
+            .pending(model, PROTOCOL)
+            .to_string()
+            .contains("/example"));
+        assert!(!link
+            .header()
+            .expect("verified")
+            .to_str()
+            .expect("ascii")
+            .contains("/example"));
+        for (pointer, v) in [
+            ("/messages/2/content/0/name", json!("Shell")),
+            ("/messages/2/content/0/input/command", json!("printf changed")),
+            ("/messages/2/content/0/input/description", json!("changed")),
+            ("/messages/1/content/0/text", json!("- Primary working directory: /another/project")),
+            ("/messages/1/role", json!("user")),
+            ("/messages/4/content", json!("- Primary working directory: /other")),
+            (
+                "/messages/1/content/0/text",
+                json!("- Primary working directory: /example/./project"),
+            ),
+        ] {
+            let mut altered = echoed.clone();
+            *altered.pointer_mut(pointer).expect("fixture") = v;
+            let mut untrusted = ledger.link("k", &h, &altered, CURRENT, model).await;
+            assert_eq!(untrusted.denial(), Some("scope_conflict"), "{pointer}");
+            assert!(untrusted.restore_history(&altered, &raw).is_none());
+        }
+        let mut wrong_wire = ledger.link("k", &h, &echoed, CURRENT, model).await;
+        assert!(wrong_wire
+            .restore_history(&echoed, br#"{"messages":[]}"#)
+            .is_none());
+        assert!(wrong_wire.header().is_none());
+        let mut follow = echoed.clone();
+        follow["messages"].as_array_mut().expect("array").extend([
+            json!({"role":"assistant","content":"done"}),
+            json!({"role":"user","content":"next"}),
+        ]);
+        let mut next = ledger.link("k", &h, &follow, CURRENT, model).await;
+        let sent = next
+            .restore_history(&follow, &serde_json::to_vec(&follow).expect("wire"))
+            .expect("keep the same prefix");
+        let restored = serde_json::from_slice::<Value>(&sent).expect("valid");
+        assert_eq!(restored["messages"][2], wire["messages"][2]);
+        assert_eq!(restored["messages"][6], follow["messages"][6]);
+        let mut unpaired = follow.clone();
+        unpaired["messages"][3]["content"][0]["tool_use_id"] = json!("call_fixture");
+        let mut orphan = ledger.link("k", &h, &unpaired, CURRENT, model).await;
+        assert!(orphan
+            .restore_history(&unpaired, &serde_json::to_vec(&unpaired).expect("payload"))
+            .is_none());
+        assert_eq!(
+            orphan.pending(model, PROTOCOL)["tool_match_failure"],
+            "directory_echo_unverified"
+        );
+        assert!(orphan.header().is_none());
+        let mut foreign = ledger.link("other", &h, &follow, CURRENT, model).await;
+        assert!(foreign.restore_history(&follow, &raw).is_none());
+    }
+}

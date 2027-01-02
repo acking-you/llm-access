@@ -62,11 +62,39 @@ fn usage_id(value: &str) -> bool {
 /// Unforgeable by a request header. The scope is not included in Debug or
 /// Usage.
 pub struct Link {
+    echo_plan: origin::directory::Plan,
+    restored: usize,
     data: Value,
     mismatch: Option<&'static str>,
 }
 
 impl Link {
+    /// Reconstitute only a verified, already-emitted Bash history item for
+    /// the protected peer. The client's payload and all other providers keep
+    /// the original bytes. A failed projection closes admission.
+    pub fn restore_history(&mut self, client: &Value, wire: &[u8]) -> Option<Vec<u8>> {
+        if self.denial().is_some() {
+            return None;
+        }
+        match self.echo_plan.apply(client, wire) {
+            Ok(Some((body, count))) => {
+                self.restored = count;
+                Some(body)
+            },
+            Ok(None) => None,
+            Err(()) => {
+                self.data["ownership"] = json!("conflict");
+                self.mismatch = Some("directory_echo_unverified");
+                None
+            },
+        }
+    }
+    fn note_echoes(&self, record: &mut Value) {
+        if self.restored != 0 {
+            record["restored_directory_echoes"] = json!(self.restored);
+        }
+    }
+
     /// A denial must skip this node before acquisition of the shared quota.
     pub fn denial(&self) -> Option<&'static str> {
         if !self.data["usage_id"].as_str().is_some_and(usage_id) {
@@ -91,7 +119,7 @@ impl Link {
         &self,
         history: Option<(&ImageHistory, usize, usize)>,
     ) -> Option<HeaderValue> {
-        if self.denial().is_some() {
+        if self.denial().is_some() || (self.echo_plan.requires_projection() && self.restored == 0) {
             return None;
         }
         let raw = if let Some((history, input, retained)) = history {
@@ -119,6 +147,7 @@ impl Link {
         if let Some(reason) = self.mismatch {
             data["tool_match_failure"] = json!(reason);
         }
+        self.note_echoes(&mut data);
         data["instance"] = json!("claude-code");
         data["model"] = json!(model);
         data["protocol"] = json!(protocol);
@@ -143,6 +172,7 @@ impl Link {
         {
             return None;
         }
+        self.note_echoes(&mut receipt);
         receipt["ownership"] = self.data["ownership"].clone();
         receipt["sent_to_liftgate"] = json!(true);
         Some(receipt)

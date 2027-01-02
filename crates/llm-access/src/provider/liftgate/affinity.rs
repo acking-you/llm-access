@@ -187,7 +187,7 @@ impl Continuation {
         let results = llm_access_handoff::tool_return(tail)?;
         let parent = service
             .ledger
-            .verified_liftgate_parent(key, &super::super::request_usage::handoff_headers(headers), body)
+            .liftgate_routing_parent(key, &super::super::request_usage::handoff_headers(headers), body)
             .await?;
         let (model, _) = service
             .catalog

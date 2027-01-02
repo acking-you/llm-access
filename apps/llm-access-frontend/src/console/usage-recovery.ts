@@ -85,6 +85,7 @@ const gatewayMismatches = {
   principal_mismatch: "密钥、项目或会话归属发生变化",
   anchor_changed: "首条用户消息与发起工具调用时不一致",
   arguments_changed: "工具名或参数与实际发出时不一致",
+  directory_echo_unverified: "无法按原工作目录核对 Bash 历史，未发给 Liftgate",
   missing_call: "当前历史缺少配对的工具调用",
   mixed_batch: "工具结果来自不同批次，或部分归属未确认",
 };
@@ -158,7 +159,9 @@ export function recoveryInfo(value: unknown) {
     : beforePreparation || !sent || (verified && failed && (terminal.enter_sent === false || Number(transfer.prompt_bytes) === 0)) ? "未提交" : "提交未确认";
   const detailPath = sent && usage ? "/admin/llm-gateway/liftgate-recoveries/" + row.id + "?usage_id=" + usage : "";
   const loading = !imported ? "" : confirmed ? "完整加载" : failed ? "未完整加载" : "加载待确认";
-  return { id: row.id, usage, sourceId, detailPath, stage, via, failed, status, trigger, failure, mismatch, tone, source, target, trimCause,
+  const count = row.restored_directory_echoes;
+  const directoryEchoes = typeof count === "number" && Number.isInteger(count) && count > 0 && count <= 512 ? count : 0;
+  return { id: row.id, usage, sourceId, detailPath, stage, via, failed, status, trigger, failure, mismatch, tone, source, target, trimCause, directoryEchoes,
     beforePreparation, method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
 }
 

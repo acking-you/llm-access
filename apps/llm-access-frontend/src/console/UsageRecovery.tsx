@@ -144,6 +144,7 @@ function Panel({ snapshot, onOpenEvent }: { snapshot: Recovery; onOpenEvent: Ope
       {snapshot.imported && <span>{snapshot.loading}</span>}
     </div>
     <div className="lg-rc-hop"><span>{snapshot.source}</span><ArrowRight size={14} aria-hidden="true" /><span>{snapshot.target}</span></div>
+    {snapshot.directoryEchoes > 0 && <div className="lg-rc-context">已核对 {snapshot.directoryEchoes} 条 Bash 调用的原目录和完整参数，仅还原历史，未重新执行。</div>}
     {snapshot.trigger && <div className="lg-rc-context">{snapshot.trigger}
       {Number(transfer.input_limit) > 0 && <> · {size(transfer.normalized_bytes)} / {size(transfer.input_limit)}</>}
       {removed && <> · 裁剪 {amount(transfer.removed)} 张历史图片</>}

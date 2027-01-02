@@ -517,7 +517,6 @@ async fn dispatch_fallback_attempt(
     };
 
     capture_client_request_body_json(&mut input.usage_meta, &input.client_body);
-    capture_upstream_request_body_json(&mut input.usage_meta, &upstream_body);
     merge_fallback_diagnostics(
         &mut input.usage_meta,
         &input.review_id,
@@ -537,7 +536,7 @@ async fn dispatch_fallback_attempt(
             .as_ref()
             .map_or(trace.source_usage_event_id.as_str(), |c| c.request_usage_event_id.as_str());
         let body = serde_json::from_slice::<Value>(&input.client_body).unwrap_or_default();
-        let link = approved
+        let mut link = approved
             .ledger()
             .link(
                 &input.key.key_id,
@@ -547,6 +546,12 @@ async fn dispatch_fallback_attempt(
                 input.original_model.as_deref().unwrap_or(&target_model),
             )
             .await;
+        if let Some(native) = link.restore_history(&body, &upstream_body) {
+            upstream_body = Bytes::from(native);
+        }
+        // This snapshot is write-once. Capture the final peer copy, not the
+        // original client echo that is retained separately above.
+        capture_upstream_request_body_json(&mut input.usage_meta, &upstream_body);
         let mut pending = link.pending(&target_model, wire_protocol);
         let Some(header) = super::request_usage::handoff_header(usage_id,&link) else {
             let reason = link.denial().unwrap_or("invalid_reference");
@@ -605,6 +610,7 @@ async fn dispatch_fallback_attempt(
             },
         }
     } else {
+        capture_upstream_request_body_json(&mut input.usage_meta, &upstream_body);
         (&*FALLBACK_CLIENT, FALLBACK_CLIENT.post(upstream_url))
     };
     request = request

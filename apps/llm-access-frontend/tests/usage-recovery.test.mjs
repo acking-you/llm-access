@@ -145,3 +145,14 @@ test("tool matching distinguishes checked peer failures from local issuer confli
   assert.equal(recoveryInfo(local).mismatch,"工具名或参数与实际发出时不一致");
   assert.equal(recoveryInfo({...local,stage:"P0",status:"completed"}).mismatch,"");
 });
+
+test("Bash echo markers are bounded and distinguish a denied handoff", () => {
+  const valid = recoveryInfo({ ...receipt, restored_directory_echoes: 2 });
+  assert.equal(valid.directoryEchoes, 2);
+  for (const value of [-1, 0, 1.1, 513, "2", null, undefined]) {
+    assert.equal(recoveryInfo({ ...receipt, restored_directory_echoes: value }).directoryEchoes, 0);
+  }
+  const failure = recoveryInfo({ ...receipt, stage: "P3", status: "failed", sent_to_liftgate: false,
+    receipt_verified: false, tool_match_failure: "directory_echo_unverified" });
+  assert.match(failure.mismatch, /工作目录/);
+});

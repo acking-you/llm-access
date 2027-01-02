@@ -6,8 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use http::HeaderMap;
+pub(crate) mod directory;
 mod shared;
+
+use http::HeaderMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -32,6 +34,8 @@ struct Proof {
     model: Option<String>,
     usage: String,
     args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
     conflict: bool,
 }
 impl Proof {
@@ -41,6 +45,7 @@ impl Proof {
             && matches!(self.source.as_str(), "grok" | "kiro" | "liftgate" | "other")
             && self.model.as_deref().is_none_or(safe_name)
             && usage_id(&self.usage)
+            && self.directory.as_deref().is_none_or(|id| crate::hex(id, 64))
             && self.args.as_deref().is_none_or(|id| crate::hex(id, 64))
     }
 }
@@ -76,6 +81,7 @@ impl Book {
 #[derive(Default)]
 struct Registry {
     local: Mutex<Book>,
+    echoes: Mutex<directory::Book>,
     cache: Option<Shared>,
 }
 
@@ -97,6 +103,7 @@ struct Context {
     previous: Option<String>,
     ids: Vec<String>,
     signatures: BTreeMap<String, String>,
+    echoes: Vec<directory::Echo>,
     invalid: bool,
 }
 fn header<'a>(headers: &'a HeaderMap, names: &[&str]) -> &'a str {
@@ -172,6 +179,7 @@ impl Context {
             explicit_session: !session.is_empty() || !conversation.trim().is_empty() || embedded_session,
             previous: identifier(&root["previous_response_id"]).map(response),
             signatures: BTreeMap::new(),
+            echoes: Vec::new(),
             ids: Vec::new(),
             invalid: false,
         };
@@ -268,6 +276,7 @@ pub struct RoutingContext {
 /// are recorded, after the terminal stream status is known.
 pub struct Issuer {
     ledger: Ledger,
+    directory: Option<String>,
     principal: String,
     scope: String,
 }
@@ -295,6 +304,11 @@ impl Issuer {
                     source: source.clone(),
                     model: model.clone(),
                     usage: usage.to_owned(),
+                    directory: if provider == "liftgate" && args.is_some() {
+                        self.directory.clone()
+                    } else {
+                        None
+                    },
                     args,
                     conflict: false,
                 };
@@ -320,6 +334,7 @@ impl Ledger {
         let cache = config.map(Shared::new).transpose()?;
         Ok(Self(Arc::new(Registry {
             local: Mutex::default(),
+            echoes: Mutex::default(),
             cache,
         })))
     }
@@ -372,12 +387,13 @@ impl Ledger {
         }
         Issuer {
             ledger: self.clone(),
+            directory: if c.explicit_session { directory::stamp(body) } else { None },
             principal: c.principal,
             scope: c.scope,
         }
     }
 
-    async fn resolve(&self, c: &mut Context) -> Result<Option<Proof>, &'static str> {
+    async fn resolve(&self, c: &mut Context, body: &Value) -> Result<Option<Proof>, &'static str> {
         if c.invalid {
             return Err("invalid_batch_shape");
         }
@@ -401,6 +417,7 @@ impl Ledger {
             c.scope.clone_from(&prior.scope);
         }
         let mut unknown = false;
+        let mut batch = None;
         for id in &c.ids {
             let Some(record) = found.get(id) else {
                 unknown = true;
@@ -414,7 +431,22 @@ impl Ledger {
                 None if c.previous.is_none() && record.args.is_some() => {
                     return Err("missing_call")
                 },
-                Some(sig) if Some(sig) != record.args.as_ref() => return Err("arguments_changed"),
+                Some(sig) if Some(sig) != record.args.as_ref() => {
+                    if !c.explicit_session
+                        || c.previous.is_some()
+                        || c.signatures.len() != c.ids.len()
+                    {
+                        return Err("arguments_changed");
+                    }
+                    if batch.is_none() {
+                        batch = directory::Batch::extract(body);
+                    }
+                    let verified = batch
+                        .as_ref()
+                        .and_then(|b| b.verify(id, sig, record))
+                        .ok_or("arguments_changed")?;
+                    c.echoes.push(verified);
+                },
                 _ => {},
             }
             if source.is_some_and(|prev| {
@@ -449,7 +481,7 @@ impl Ledger {
                 && c.ids.len() == c.signatures.len()
                 && c.ids.iter().all(|id| c.signatures.contains_key(id)));
         let parent = if has_return && complete {
-            self.resolve(&mut c)
+            self.resolve(&mut c, body)
                 .await
                 .ok()
                 .flatten()
@@ -473,6 +505,29 @@ impl Ledger {
         headers: &HeaderMap,
         body: &Value,
     ) -> Option<String> {
+        let (usage, exact) = self.liftgate_parent(key, headers, body).await?;
+        exact.then_some(usage)
+    }
+
+    /// A verified directory echo can identify a destination but must not
+    /// authorize reuse of the previous content decision.
+    pub async fn liftgate_routing_parent(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        body: &Value,
+    ) -> Option<String> {
+        self.liftgate_parent(key, headers, body)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    async fn liftgate_parent(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        body: &Value,
+    ) -> Option<(String, bool)> {
         let mut c = Context::make(key, headers, body);
         if c.invalid
             || c.previous.is_some()
@@ -482,8 +537,10 @@ impl Ledger {
         {
             return None;
         }
-        let parent = self.resolve(&mut c).await.ok()?;
-        parent.filter(|p| p.source == "liftgate").map(|p| p.usage)
+        let parent = self.resolve(&mut c, body).await.ok()?;
+        parent
+            .filter(|p| p.source == "liftgate")
+            .map(|p| (p.usage, c.echoes.is_empty()))
     }
 
     /// Bind one approved physical attempt. Never trust a client assertion
@@ -498,7 +555,7 @@ impl Ledger {
     ) -> crate::Link {
         let mut c = Context::make(key, headers, body);
         let empty = c.ids.is_empty() && c.previous.is_none();
-        let (ownership, origin, mismatch) = match self.resolve(&mut c).await {
+        let (ownership, origin, mismatch) = match self.resolve(&mut c, body).await {
             Ok(Some(origin)) => ("verified", Some(origin), None),
             Ok(None) => ("self_contained", None, None),
             Err("mixed_batch") => ("mixed", None, Some("mixed_batch")),
@@ -513,7 +570,14 @@ impl Ledger {
             "source_usage_id":trusted.map(|p|&p.usage),
             "requested_model":if safe_name(model){model}else{"unknown"}
         });
+        let echo_plan = if mismatch.is_none() && c.explicit_session && c.previous.is_none() {
+            self.0.echoes.lock().remember(&c.scope, c.echoes)
+        } else {
+            Default::default()
+        };
         crate::Link {
+            echo_plan,
+            restored: 0,
             data,
             mismatch,
         }

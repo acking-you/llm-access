@@ -53,6 +53,60 @@ async fn compacted_batch_requires_verified_tools_and_keeps_new_system_notes_for_
 }
 
 #[tokio::test(start_paused = true)]
+async fn shortened_bash_echo_can_claim_only_its_original_liftgate_batch() {
+    super::super::with_fixture("http://127.0.0.1:1", async {
+        let node = service().expect("fixture");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "session-one".parse().expect("fixture"));
+        let input = json!({"model": MODEL,"messages":[
+            {"role":"system","content":" - Primary working directory: /test/dir"},
+            {"role":"user","content":"fixture"}
+        ]});
+        let call = json!({"role":"assistant","content":[
+            {"type":"text","text":"Checking."},
+            {"type":"tool_use","id":"toolu_one","name":"Bash","input":{"command":"cd /test/dir && printf one"}},
+            {"type":"tool_use","id":"toolu_two","name":"Bash","input":{"command":"cd /test/dir && printf two"}}
+        ]});
+        let mut seen = Observations::default();
+        seen.observe(&call);
+        let reply=seen.tool_reply().expect("tool batch");
+        node.ledger.issuer("key",&headers,&input).await.commit(seen,"liftgate",Some(MODEL),USAGE);
+        node.affinity.prepare(&serde_json::to_vec(&input).expect("input"),"/v1/messages",MODEL)
+            .expect("prepare").seal(USAGE,"anonymous",reply);
+        let mut body = input.clone();
+        body["messages"].as_array_mut().expect("array").extend([
+            call.clone(),
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_two","content":"two"},
+                {"type":"tool_result","tool_use_id":"toolu_one","content":"one"}
+            ]}),
+        ]);
+        body["messages"][2]["content"][1]["input"]["command"]=json!("printf one");
+        body["messages"][2]["content"][2]["input"]["command"]=json!("printf two");
+        for (path, bad) in [
+            ("/messages/0/content",json!("- Primary working directory: /other")),
+            ("/messages/2/content/0/text",json!("Changed.")),
+            ("/messages/2/content/2/input/command",json!("printf other")),
+            ("/messages/3/content/1/tool_use_id",json!("call_one")),
+            ("/messages/3/content/1/tool_use_id",json!("toolu_two")),
+        ] {
+            let mut altered = body.clone();
+            *altered.pointer_mut(path).expect("fixture")=bad;
+            assert!(Continuation::claim("key",&headers,&altered,&[]).await.is_none(),"{path}");
+        }
+        let claimed=Continuation::claim("key",&headers,&body,&[]).await.expect("one matching parent");
+        assert_eq!(claimed.report()["source_usage_id"], USAGE);
+        let mut link=node.ledger.link("key",&headers,&body,"llm-usage-89512ae5-1769-499d-9ece-eefad1d00993",MODEL).await;
+        assert!(link.header().is_none());
+        let wire=link.restore_history(&body,&serde_json::to_vec(&body).expect("wire")).expect("verified");
+        assert_eq!(serde_json::from_slice::<Value>(&wire).expect("json")["messages"][2],call);
+        assert!(link.header().is_some());
+        assert_eq!(link.pending(MODEL,"anthropic_messages")["restored_directory_echoes"],2);
+        assert!(Continuation::claim("key",&headers,&body,&[]).await.is_none());
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_one_verified_complete_fork_can_claim_a_pending_tool_batch() {
     super::super::with_fixture("http://127.0.0.1:1", async {
         let node = service().expect("fixture");
