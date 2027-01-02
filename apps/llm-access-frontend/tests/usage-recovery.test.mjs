@@ -134,7 +134,10 @@ test("tool matching distinguishes checked peer failures from local issuer confli
   const prepared = recoveryInfo({...failure,transfer:{...failure.transfer,submitted_ms:123}});
   assert.equal(prepared.beforePreparation,false);
   assert.equal(prepared.cli,"已提交");
-  assert.equal(recoveryInfo(failure).mismatch, "裁剪前的历史指纹不一致");
+  assert.equal(recoveryInfo(failure).mismatch, "来源请求或裁剪前的历史指纹不一致");
+  const replay = {...failure,transfer:{tool_match_failure:"already_received"}};
+  assert.equal(recoveryInfo(replay).mismatch, "这批工具结果已经接收，请从最新回复继续");
+  assert.equal(recoveryInfo({...replay,receipt_verified:false}).mismatch, "");
   assert.equal(recoveryInfo({...failure,receipt_verified:false}).mismatch, "");
   assert.equal(recoveryInfo({...failure,transfer:{tool_match_failure:"never show private text"}}).mismatch,"");
   const local = {...failure,sent_to_liftgate:false,receipt_verified:false,failure:"scope_conflict",

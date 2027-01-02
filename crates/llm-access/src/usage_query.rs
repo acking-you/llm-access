@@ -859,13 +859,24 @@ fn normalize_kiro_latency_ranking_query(
 
 impl From<&UsageEvent> for AdminUsageEventView {
     fn from(value: &UsageEvent) -> Self {
+        Self::project(value, false)
+    }
+}
+
+impl AdminUsageEventView {
+    // The private live list never copies a request payload or unbounded
+    // diagnostics. Its small route projection is assembled separately.
+    fn project(value: &UsageEvent, live: bool) -> Self {
         let latency_ms = usage_latency_ms(value);
-        let first_kiro_frame_ms =
-            diagnostics_i32(value, &["kiro_runtime_response", "first_kiro_frame_ms"]);
+        let first_kiro_frame_ms = if live {
+            None
+        } else {
+            diagnostics_i32(value, &["kiro_runtime_response", "first_kiro_frame_ms"])
+        };
         let downstream_disconnect_reason = value
             .stream
             .downstream_disconnect
-            .filter(|disconnected| *disconnected)
+            .filter(|disconnected| !live && *disconnected)
             .and_then(|_| diagnostics_string(value, &["downstream_disconnect_reason"]));
         Self {
             id: value.event_id.clone(),
@@ -874,7 +885,7 @@ impl From<&UsageEvent> for AdminUsageEventView {
             key_name: value.key_name.clone(),
             account_name: value.account_name.clone(),
             request_method: value.request_method.clone(),
-            request_url: value.request_url.clone(),
+            request_url: if live { value.endpoint.clone() } else { value.request_url.clone() },
             latency_ms,
             routing_wait_ms: optional_i64_to_i32(value.timing.routing_wait_ms),
             upstream_headers_ms: optional_i64_to_i32(value.timing.upstream_headers_ms),
@@ -908,7 +919,7 @@ impl From<&UsageEvent> for AdminUsageEventView {
             same_account_retry_count: value.retry.same_account_retry_count,
             same_account_retry_delay_ms: value.retry.same_account_retry_delay_ms,
             same_account_retry_reasons: value.retry.same_account_retry_reasons.clone(),
-            routing_diagnostics_json: value.routing_diagnostics_json.as_deref().map(public_diagnostics),
+            routing_diagnostics_json: value.routing_diagnostics_json.as_deref().filter(|_| !live).map(public_diagnostics),
             endpoint: value.endpoint.clone(),
             model: value.model.clone(),
             mapped_model: value.mapped_model.clone(),
@@ -924,10 +935,10 @@ impl From<&UsageEvent> for AdminUsageEventView {
                 .as_deref()
                 .and_then(|raw| raw.parse().ok()),
             credit_usage_missing: value.credit_usage_missing,
-            client_ip: value.client_ip.clone(),
-            ip_region: value.ip_region.clone(),
-            last_message_content: value.last_message_content.clone(),
-            error_message: value.error_message.clone(),
+            client_ip: if live { Default::default() } else { value.client_ip.clone() },
+            ip_region: if live { Default::default() } else { value.ip_region.clone() },
+            last_message_content: if live { None } else { value.last_message_content.clone() },
+            error_message: if live { None } else { value.error_message.clone() },
             error_class: value.error_class.clone(),
             session_blocked: value.session_blocked,
             response_image_count: value.response_image_count,

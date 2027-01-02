@@ -176,6 +176,10 @@ pub(super) fn ledger() -> Option<llm_access_handoff::Ledger> {
     service().map(|s| s.ledger.clone())
 }
 
+pub(super) fn priority_available() -> bool {
+    service().is_some_and(|s| s.window.remaining().is_none())
+}
+
 /// Read one sanitized service receipt on explicit demand. The endpoint is
 /// derived exclusively from the fixed local peer and the credential never
 /// leaves this process. This request shares admission with model calls.

@@ -1,4 +1,4 @@
-//! One optional terminal native segment. It never participates in a review,
+//! One optional native segment. It never participates in a review,
 //! consumes the original request admission and cannot grow another chain.
 use super::*;
 use crate::provider::{moderation_fallback::is_moderation_fallback_hop, review_pool};
@@ -20,6 +20,7 @@ pub(super) async fn dispatch(
     body: Bytes,
     deps: ProviderDispatchDeps,
     automatic: &mut AutomaticRequest,
+    preferred: bool,
 ) -> Response {
     let prior = automatic.diagnostics["request_chain_previous_failure"].clone();
     automatic.trigger = "sol_pool_fallback";
@@ -27,11 +28,11 @@ pub(super) async fn dispatch(
         "request_chain_previous_failure":prior,
         "fallback_graph":{"stage_id":"kiro-sol-pool","node_id":"kiro-sol-pool",
             "node_name":"Kiro · Sol","provider_type":"kiro","native_account_pool":true},
-        "sol_pool_fallback":{"model":review_pool::SOL_MODEL, "terminal":true,
+        "sol_pool_fallback":{"model":review_pool::SOL_MODEL, "terminal":!preferred,"priority":preferred,
             "previous_status":prior["status_code"],"previous_usage_id":prior["usage_event_id"]},
     });
     let decision = &mut automatic.diagnostics["sol_pool_fallback"];
-    if automatic.kiro_permit.lock().is_none() || automatic.next_layer_available {
+    if automatic.kiro_permit.lock().is_none() || (automatic.next_layer_available && !preferred) {
         decision["skipped"] = json!("admission_required");
         return request_error(StatusCode::SERVICE_UNAVAILABLE, "Sol requires request admission");
     }
@@ -60,7 +61,7 @@ pub(super) async fn dispatch(
 /// The original model stays on the request. A route decision by itself
 /// must never be reported as an upstream send, especially for a busy pool.
 pub(super) fn observe(event: &mut UsageEvent, detail: &mut Value) {
-    if detail["sol_pool_fallback"]["terminal"] != true {
+    if !detail["sol_pool_fallback"].is_object() {
         return;
     }
     let sent = detail["protocol_attempts"].as_array().is_some_and(|rows| {

@@ -84,9 +84,16 @@ struct Registry {
 #[derive(Clone, Default)]
 pub struct Ledger(Arc<Registry>);
 
+impl std::fmt::Debug for Ledger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ledger").finish_non_exhaustive()
+    }
+}
+
 struct Context {
     principal: String,
     scope: String,
+    explicit_session: bool,
     previous: Option<String>,
     ids: Vec<String>,
     signatures: BTreeMap<String, String>,
@@ -149,9 +156,20 @@ impl Context {
             metadata["root_conversation_id"].as_str().unwrap_or(""),
         ]);
         let explicit = ![session, conversation, user].iter().all(|v| v.is_empty());
+        // A bare user ID can span many independent conversations. Claude
+        // Code sends its private session in one of two metadata envelopes.
+        let embedded_session = user.len() <= 2048
+            && (user
+                .rsplit_once("_session_")
+                .is_some_and(|(_, id)| !id.trim().is_empty())
+                || user.starts_with('{')
+                    && serde_json::from_str::<Value>(user)
+                        .ok()
+                        .is_some_and(|value| identifier(&value["session_id"]).is_some()));
         let mut this = Self {
             principal,
             scope: String::new(),
+            explicit_session: !session.is_empty() || !conversation.trim().is_empty() || embedded_session,
             previous: identifier(&root["previous_response_id"]).map(response),
             signatures: BTreeMap::new(),
             ids: Vec::new(),
@@ -199,6 +217,9 @@ impl Context {
     }
     fn part(&mut self, p: &Value) {
         let Some(id) = call_id(p) else {
+            if matches!(p["type"].as_str(), Some("function_call_output" | "custom_tool_call_output" | "tool_result")) {
+                self.invalid = true;
+            }
             return;
         };
         let key = tool(id);
@@ -230,6 +251,17 @@ impl Context {
             _ => {},
         }
     }
+}
+
+/// A hint about a previous successful reply. It is never a moderation receipt.
+pub struct RoutingContext {
+    /// Hash of a specific conversation scoped to the authenticated key and
+    /// project.
+    pub session: Option<String>,
+    /// Never fall back to session affinity if a tool issuer cannot be verified.
+    pub has_return: bool,
+    /// Verified parent Usage ID for a complete tool batch or previous response.
+    pub parent: Option<String>,
 }
 
 /// Issuer of the final client reply. Only successful client-visible turns
@@ -398,6 +430,38 @@ impl Ledger {
             return Err("mixed_batch");
         }
         Ok(source.cloned())
+    }
+
+    /// Check signed-off observations, not a provider named in client metadata.
+    /// The destination still has to exist in the current authorized route.
+    pub async fn routing_context(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        body: &Value,
+    ) -> RoutingContext {
+        let mut c = Context::make(key, headers, body);
+        let has_return =
+            c.invalid || !c.ids.is_empty() || body.get("previous_response_id").is_some();
+        let session = c.explicit_session.then(|| c.scope.clone());
+        let complete = c.previous.is_some()
+            || (!c.ids.is_empty()
+                && c.ids.len() == c.signatures.len()
+                && c.ids.iter().all(|id| c.signatures.contains_key(id)));
+        let parent = if has_return && complete {
+            self.resolve(&mut c)
+                .await
+                .ok()
+                .flatten()
+                .map(|proof| proof.usage)
+        } else {
+            None
+        };
+        RoutingContext {
+            session,
+            has_return,
+            parent,
+        }
     }
 
     /// A previous model response is eligible for an incremental content

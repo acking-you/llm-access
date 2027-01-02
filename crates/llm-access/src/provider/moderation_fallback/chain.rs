@@ -56,22 +56,7 @@ impl Chain {
             .graph
             .take()
             .is_none_or(|graph| graph.continue_after_stream_failure);
-        let targets = input.config.graph.take().unwrap_or_else(|| {
-            std::iter::once(ModerationFallbackTarget {
-                provider_type: input.config.provider_type.clone(),
-                base_url: input.config.base_url.clone(),
-                api_key: input.config.api_key.clone(),
-                model: input.config.model.clone(),
-            })
-            .chain(std::mem::take(&mut input.config.additional_targets))
-            .map(|target| graph::ResolvedTarget {
-                target,
-                node: None,
-                managed_routes: Vec::new(),
-                managed_strategy: Default::default(),
-            })
-            .collect()
-        });
+        let targets = input.config.take_targets();
         Self {
             continuation: None,
             handoff: None,
@@ -283,6 +268,7 @@ impl Chain {
                 "moderation_fallback_chain": {
                     "attempt": self.active_index + 1 + usize::from(self.inserted && self.handoff.is_none()),
                     "target_count": self.targets.len() + usize::from(self.inserted),
+                    "destination":priority::destination(resolved, self.managed_index),
                     "account_model_chain": std::iter::once(target.model.clone()).chain(input.config.additional_targets.iter().map(|target| target.model.clone())).collect::<Vec<_>>(),
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": false,

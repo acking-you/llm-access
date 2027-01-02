@@ -36,6 +36,7 @@ impl Drop for Peers {
 #[derive(Clone, Copy, Debug)]
 enum Verdict {
     Allow,
+    GrokOnce,
     Deny,
     Malformed,
     Timeout,
@@ -87,7 +88,7 @@ impl Peers {
                 if path=="/v1/messages" {
                     let trigger = headers[llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER].to_str().expect("trigger");
                     assert!(matches!(trigger, "moderation" | "kiro_primary_error" | "key_route"));
-                    if matches!(verdict, Verdict::RateLimit) {
+                    if matches!(verdict, Verdict::RateLimit) || (matches!(verdict,Verdict::GrokOnce) && calls.lock().expect("calls").len()>1) {
                         return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"type":"rate_limit_error","message":"rate limited"}}))).into_response();
                     }
                     if matches!(verdict, Verdict::Policy) {
@@ -153,7 +154,7 @@ impl Peers {
                 let block=matches!(verdict, Verdict::Deny);
                 let text=if matches!(verdict,Verdict::Malformed) {
                     "SAFE".into()
-                } else if matches!(verdict, Verdict::RateLimit | Verdict::Partial | Verdict::Policy | Verdict::RejectOnce | Verdict::SizeOnce) && !content {
+                } else if matches!(verdict, Verdict::GrokOnce | Verdict::RateLimit | Verdict::Partial | Verdict::Policy | Verdict::RejectOnce | Verdict::SizeOnce) && !content {
                     "Sol fixture answer".into()
                 } else if content {
                     json!({"outcome":if block {"block"} else {"allow"},"risk_level":if block {"high"} else {"low"},

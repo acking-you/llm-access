@@ -180,7 +180,7 @@ impl ProviderState {
             )),
             gc_wheel,
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
-            recent_refusals: Arc::default(),
+            recent_usage: Arc::default(),
             kiro_request_scheduler: KiroRequestScheduler::with_protection(
                 std::env::var("LLM_ACCESS_KIRO_SESSIONS_PER_ACCOUNT")
                     .ok()

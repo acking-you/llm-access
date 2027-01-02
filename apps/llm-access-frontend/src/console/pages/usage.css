@@ -2,6 +2,58 @@
   min-width: 0;
 }
 
+.usage-live-bar,
+.usage-live-bar > strong,
+.usage-live-bar > div,
+.usage-priority > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-live-bar {
+  padding: 10px 16px;
+  gap: 8px 14px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-sunk, var(--muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-live-bar[data-online="true"] > strong {
+  color: var(--success);
+}
+
+.usage-live-bar > div {
+  margin-inline-start: auto;
+}
+
+.usage-live-bar small,
+.usage-priority p {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.55;
+  margin: 0;
+}
+
+.usage-priority {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.console-usage-list-panel tr[data-live="running"] {
+  background: color-mix(in oklab, var(--success) 5%, var(--card));
+}
+
+@media (max-width: 640px) {
+  .usage-live-bar { padding: 10px 12px; }
+  .usage-live-bar > div { margin-inline-start: 0; }
+  .usage-live-bar small { flex-basis: 100%; }
+}
+
 .console-screening {
   display: grid;
   gap: 10px;

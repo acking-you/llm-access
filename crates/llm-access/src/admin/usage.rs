@@ -10,6 +10,16 @@ pub(crate) async fn list_llm_gateway_usage_events(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
+    // Live views use a separate bounded response gate. They never take the
+    // archive worker's sole permit, even during a long historical query.
+    let recent = &state.provider_state.recent_usage;
+    if let Some(gate) = recent.gate(&uri) {
+        let permit = match acquire_admin_usage_query_permit_from_gate(gate).await {
+            Ok(permit) => permit,
+            Err(response) => return response.into_response(),
+        };
+        return hold_usage_query_permit(recent.page(&uri), permit);
+    }
     let _permit = match acquire_admin_usage_query_permit(&state).await {
         Ok(permit) => permit,
         Err(response) => return response.into_response(),
@@ -79,7 +89,7 @@ pub(crate) async fn get_llm_gateway_usage_event(
     // Only an exact inspector miss may use a private terminal snapshot. Full
     // payloads, authorization failures and query errors stay authoritative.
     if response.status() == StatusCode::NOT_FOUND && uri.query() == Some("view=inspect") {
-        if let Some(bytes) = state.provider_state.recent_refusals.read(&event_id) {
+        if let Some(bytes) = state.provider_state.recent_usage.read(&event_id) {
             response = (
                 [
                     (header::CONTENT_TYPE, "application/json"),

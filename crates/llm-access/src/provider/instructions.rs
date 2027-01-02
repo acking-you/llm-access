@@ -10,6 +10,11 @@ use llm_access_kiro::canonical::native_tools::VerifiedCatalog;
 
 use super::kiro_protocol::normalized_kiro_messages_path;
 
+/// Already parsed at ingress. Keep only a bounded display label, including
+/// for requests where no system instruction had to be rewritten.
+#[derive(Clone)]
+pub(super) struct RequestedModel(pub String);
+
 /// Only constructed at authenticated Kiro ingress. A caller cannot attach
 /// proof through a header, payload, or a managed-provider handoff.
 pub(super) struct ToolCheck<'a> {
@@ -135,6 +140,19 @@ pub(super) async fn prepare(
     };
     // Existing endpoint validators keep ownership of malformed-JSON errors.
     let mut value = serde_json::from_slice::<serde_json::Value>(&original).ok();
+    if let Some(model) = value
+        .as_ref()
+        .and_then(|v| v["model"].as_str())
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 192
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:/@+~[]".contains(&b))
+        })
+    {
+        parts.extensions.insert(RequestedModel(model.to_owned()));
+    }
     let from_responses = parts.extensions.remove::<Normalization>();
     let already_normalized = from_responses.is_some();
     let mut normalization = from_responses.unwrap_or_else(|| {

@@ -41,6 +41,7 @@ function rejectedTurn(diagnostics: JsonObject, error: unknown): string {
   if (failure.reason === "event_queue_limit") return "事件队列超限";
   if (failure.reason === "terminal_limit") return "终端缓冲区超限";
   if (failure.reason === "incomplete_read") return "历史未完整加载";
+  if (failure.reason === "already_received") return "这批结果已接收，未重复投递";
   // Older events predate the structured failure. Only recognize the two
   // exact messages on an admitted Liftgate attempt.
   if (failure.reason === "instance_busy" || error === "upstream failed the turn (upstream_unavailable): Claude Code is busy. Finish an active turn before starting another session."
@@ -55,7 +56,7 @@ export function liftgateDecision(diagnostics: JsonObject, error?: unknown) {
   if (report.provider !== "liftgate-claude-code") return null;
   const admission = record(diagnostics.liftgate_admission);
   const prior = record(diagnostics.liftgate_affinity);
-  const priority = prior.priority === true && prior.reason === "verified_tool_batch"
+  const priority = prior.priority === true && (prior.reason === "verified_tool_batch" || prior.reason === "verified_compacted_batch")
     && typeof prior.source_usage_id === "string" && /^llm-usage-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:-\d{1,4})?$/.test(prior.source_usage_id)
     && typeof prior.session_ref === "string" && /^[a-f0-9]{24}$/.test(prior.session_ref)
     && typeof prior.age_ms === "number" && Number.isSafeInteger(prior.age_ms) && prior.age_ms >= 0

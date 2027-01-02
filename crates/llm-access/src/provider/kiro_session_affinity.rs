@@ -56,6 +56,8 @@ struct Record {
 
 #[derive(Debug)]
 pub(crate) struct KiroSessionAffinity {
+    // Tool ownership remains observable even with no Liftgate integration.
+    pub(super) tool_ledger: llm_access_handoff::Ledger,
     records: Mutex<LruCache<String, Record>>,
     locks: crate::keyed_locks::KeyedLocks,
     backend: OnceLock<store::Store>,
@@ -79,6 +81,7 @@ impl KiroSessionAffinity {
 
     fn new(capacity: usize, ttl: Duration) -> Self {
         Self {
+            tool_ledger: Default::default(),
             records: Mutex::new(LruCache::new(
                 NonZeroUsize::new(capacity.max(1)).expect("positive affinity capacity"),
             )),
@@ -145,6 +148,51 @@ impl KiroSessionAffinity {
             Ok(value)
         } else {
             Ok(self.local_get(key))
+        }
+    }
+
+    // Route hints never grant access to a node. Prefer the latest completed
+    // reply and publish it locally before queuing the shared write. A stale
+    // finalizer cannot overwrite a newer reply during a rolling upgrade.
+    pub(super) async fn destination(&self, key: &str) -> (Option<String>, bool) {
+        let local = self.local_get(key);
+        let Some(store) = self.backend.get() else {
+            return (local, false);
+        };
+        let Ok(Ok(remote)) = tokio::time::timeout(Duration::from_millis(100), store.get(key)).await
+        else {
+            return (local, true);
+        };
+        (local.max(remote), false)
+    }
+
+    pub(super) fn publish_destination(self: &std::sync::Arc<Self>, key: String, item: String) {
+        if item.len() > 2048 {
+            return;
+        }
+        {
+            let mut cache = self.records.lock().expect("affinity records");
+            if cache.peek(&key).is_some_and(|v| v.value >= item) {
+                return;
+            }
+            cache.put(key.clone(), Record {
+                value: item.clone(),
+                updated: Instant::now(),
+            });
+        }
+        if self.backend.get().is_some() {
+            let this = self.clone();
+            tokio::spawn(async move {
+                if let Some(store) = this.backend.get() {
+                    if store
+                        .set_newer(&key, &item, this.ttl.min(Duration::from_secs(1800)))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("failed to share completed destination hint");
+                    }
+                }
+            });
         }
     }
 

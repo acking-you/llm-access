@@ -81,6 +81,7 @@ async fn provider_entry_inner(
     request: Request<Body>,
     context: std::sync::Arc<super::request_usage::RequestUsage>,
 ) -> Response {
+    let _ = context.recent_usage.set(state.recent_usage.clone());
     let authenticated = match authenticate_request(
         state.control_store.as_ref(),
         request.headers(),
@@ -238,7 +239,12 @@ async fn provider_entry_inner(
     if state.kiro_native_tools {
         deps.native_tools = context.enable_native_tools(reply.as_ref(), verified);
     }
-    let _ = context.recent_refusals.set(state.recent_refusals.clone());
+    context.mark_running(
+        &key,
+        request
+            .extensions_mut()
+            .remove::<super::instructions::RequestedModel>(),
+    );
     deps.control_store = std::sync::Arc::new(super::request_usage::RequestUsageStore {
         inner: deps.control_store,
         context: context.clone(),

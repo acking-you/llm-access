@@ -107,6 +107,20 @@ async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_at
             json!({"type":"ephemeral","ttl":"1h"});
     }
     assert_eq!(encode(&moved)["parent"], proof["full"]);
+    let mut with_note = moved.clone();
+    let messages = with_note["messages"].as_array_mut().expect("history");
+    messages.push(json!({"role":"system","content":[
+        {"type":"text","text":"new note","cache_control":{"type":"ephemeral"}}
+    ]}));
+    let receipt = encode(&with_note);
+    assert_eq!(receipt["parent"], proof["full"]);
+    assert_ne!(receipt["full"], encode(&moved)["full"]);
+    assert_eq!(receipt["messages"], 4);
+    let hashes = ImageHistory::capture(&with_note).expect("capture");
+    assert_eq!(hashes.prefix(4, 1), message_fingerprint(&[moved["messages"][0].clone()]));
+    assert_ne!(hashes.prefix(4, 2), hashes.prefix(4, 1));
+    with_note["messages"][3]["role"] = json!("user");
+    assert!(encode(&with_note)["parent"].is_null());
     moved["messages"][0]["content"][0]["cache_control"]["extra"] = json!(true);
     assert_ne!(encode(&moved)["parent"], proof["full"]);
     let msg = |content: Value| {

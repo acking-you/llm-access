@@ -24,6 +24,7 @@ struct Entry {
     link: Continuation,
     reply: ToolReply,
     prefix: [u8; 32],
+    shape: ([u8; 32], usize),
 }
 
 #[derive(Clone)]
@@ -32,12 +33,55 @@ pub(in crate::provider) struct Continuation {
     session: String,
     target: String,
     issued: Instant,
+    compacted: bool,
 }
 
 pub(super) struct Pending {
     cache: Bindings,
     prefix: [u8; 32],
     target: String,
+    shape: ([u8; 32], usize),
+}
+
+// Keeps the immutable envelope even when CC replaces the entire prefix by
+// a summary. It grants no review reuse. LG independently checks the original
+// waiter and pending call digest before accepting a shortened conversation.
+fn envelope(body: &Value) -> Option<[u8; 32]> {
+    use llm_access_handoff::Content;
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(
+            &body["model"],
+            Content(&body["system"]),
+            &body["thinking"],
+            Content(&body["tools"]),
+            &body["tool_choice"],
+        ),
+    )
+    .ok()?;
+    Some(hash.finalize().into())
+}
+
+fn compacted_history(before: &[Value]) -> bool {
+    let summary = |text: &str| {
+        text.starts_with(
+            "This session is being continued from a previous conversation that ran out of context",
+        ) && text
+            .as_bytes()
+            .windows(8)
+            .take(1024)
+            .any(|s| s == b"Summary:")
+    };
+    before.iter().take(3).any(|m| {
+        m["role"] == "user"
+            && (m["content"].as_str().is_some_and(summary)
+                || m["content"].as_array().is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|p| p["type"] == "text" && p["text"].as_str().is_some_and(summary))
+                }))
+    })
 }
 
 // Transport cache breakpoints can move between requests. Nested arguments,
@@ -80,6 +124,7 @@ impl Bindings {
             cache: self.clone(),
             prefix: prefix(&body, body["messages"].as_array()?)?,
             target: target.to_owned(),
+            shape: (envelope(&body)?, body["messages"].as_array()?.len()),
         })
     }
 }
@@ -97,9 +142,11 @@ impl Pending {
                 session: session.to_owned(),
                 target: self.target,
                 issued: Instant::now(),
+                compacted: false,
             },
             reply,
             prefix: self.prefix,
+            shape: self.shape,
         });
     }
 }
@@ -109,7 +156,7 @@ impl Continuation {
         &self.target
     }
     pub(in crate::provider) fn report(&self) -> Value {
-        json!({"priority":true, "reason":"verified_tool_batch", "source_usage_id":self.usage,
+        json!({"priority":true, "reason":if self.compacted {"verified_compacted_batch"} else {"verified_tool_batch"}, "source_usage_id":self.usage,
             "session_ref":self.session,"target_model":self.target,"age_ms":self.issued.elapsed().as_millis()})
     }
 
@@ -130,20 +177,14 @@ impl Continuation {
         {
             return None;
         }
-        let [before @ .., assistant, user] = body["messages"].as_array()?.as_slice() else {
-            return None;
-        };
-        let results = user["content"].as_array()?;
-        if assistant["role"] != "assistant"
-            || user["role"] != "user"
-            || results.is_empty()
-            || !results
-                .iter()
-                .all(|v| v["type"] == "tool_result" && v["tool_use_id"].is_string())
-            || !service.affinity.has_live_entries()
-        {
+        let all = body["messages"].as_array()?;
+        if !service.affinity.has_live_entries() {
             return None;
         }
+        let index = all.iter().rposition(|m| m["role"] == "assistant")?;
+        let (before, rest) = all.split_at(index);
+        let (assistant, tail) = rest.split_first()?;
+        let results = llm_access_handoff::tool_return(tail)?;
         let parent = service
             .ledger
             .verified_liftgate_parent(key, &super::super::request_usage::handoff_headers(headers), body)
@@ -153,15 +194,19 @@ impl Continuation {
             .select(catalog::Choice::new(rules, body["model"].as_str()?));
         let mut msg = assistant.clone();
         history::normalize_markers(std::slice::from_mut(&mut msg));
-        let (reply, expected) = {
+        let (reply, expected, shape) = {
             let entries = service.affinity.0.lock();
             let candidate = entries.iter().find(|e| {
                 e.link.usage == parent && e.link.target == model && e.link.issued.elapsed() < TTL
             })?;
-            (candidate.reply.clone(), candidate.prefix)
+            (candidate.reply.clone(), candidate.prefix, candidate.shape)
         };
-        if !reply.matches(msg["content"].as_array()?, results.len())
-            || prefix(body, before)? != expected
+        if !reply.matches(msg["content"].as_array()?, results) {
+            return None;
+        }
+        let compacted = prefix(body, before)? != expected;
+        if compacted
+            && !(all.len() < shape.1 + 1 && compacted_history(before) && envelope(body)? == shape.0)
         {
             return None;
         }
@@ -174,6 +219,8 @@ impl Continuation {
                 && e.link.target == model
                 && e.link.issued.elapsed() < TTL
         })?;
-        Some(entries.remove(index)?.link)
+        let mut link = entries.remove(index)?.link;
+        link.compacted = compacted;
+        Some(link)
     }
 }

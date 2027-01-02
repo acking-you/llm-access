@@ -79,6 +79,30 @@ impl Store {
         .context("Kiro affinity write timeout")?
     }
 
+    /// Only for route hints prefixed with a fixed-width completion timestamp.
+    pub(super) async fn set_newer(
+        &self,
+        key: &str,
+        value: &str,
+        ttl: Duration,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_millis(750), async {
+            let mut conn = self.connection().await?;
+            redis::Script::new(
+                "local old=redis.call('GET',KEYS[1]); if not old or string.len(old)>2048 or \
+                 old<ARGV[1] then redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[2]) end; return 1",
+            )
+            .key(format!("{}:{key}", self.prefix))
+            .arg(value)
+            .arg(ttl.as_secs().max(1))
+            .invoke_async::<i64>(&mut conn)
+            .await?;
+            Ok(())
+        })
+        .await
+        .context("destination hint write timeout")?
+    }
+
     pub(super) async fn set(&self, key: &str, value: &str, ttl: Duration) -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_millis(750), async {
             let mut conn = self.connection().await?;

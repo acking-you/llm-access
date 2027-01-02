@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, ShieldCheck } from "lucide-react";
 import { liftgateDecision } from "./liftgate";
+import { sessionPriority } from "./live-usage";
 import { UsageContextCompaction } from "./UsageContextCompaction";
 import { UsageRefusal } from "./UsageRefusal";
 import { UsageRecovery } from "./UsageRecovery";
@@ -23,7 +24,7 @@ function compactLabel(diagnostics: JsonObject) {
 
 function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
   const sol = asObject(diagnostics.sol_pool_fallback);
-  if (sol.terminal !== true) return null;
+  if (sol.terminal !== true && sol.priority !== true) return null;
   const pool = asObject(sol.pool);
   const skipped: Record<string, string> = {
     no_ready_account: "当前没有空闲且符合条件的账号",
@@ -38,9 +39,9 @@ function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
   const retry = sends.findIndex(row => row.status_code === 400);
   const next = retry >= 0 && validation.alternate_requested === true ? sends[retry + 1] : undefined;
   const counts = typeof pool.ready === "number" ? "池内可用 " + pool.ready + " / " + text(pool.eligible) : "";
-  return <section className="usage-liftgate-review" aria-label="Sol 末级回退">
-    <p><Pill tone={sol.skipped ? "warning" : "info"}>{sol.skipped ? "已跳过" : "Sol 末级"}</Pill>{" "}
-      {text(sol.model)} · 前序 HTTP {text(sol.previous_status)}</p>
+  return <section className="usage-liftgate-review" aria-label={sol.priority ? "Sol 会话优先" : "Sol 末级回退"}>
+    <p><Pill tone={sol.skipped ? "warning" : "info"}>{sol.skipped ? "已跳过" : sol.priority ? "优先 Sol" : "Sol 末级"}</Pill>{" "}
+      {text(sol.model)}{!sol.priority && ` · 前序 HTTP ${text(sol.previous_status)}`}</p>
     <p>{[counts, typeof diagnostics.sol_authorized_accounts === "number" && "本 Key 可选 " + diagnostics.sol_authorized_accounts,
       asObject(diagnostics.content_review).reused_for_attempt === true && "沿用本次审核结果",
       sol.skipped && (skipped[text(sol.skipped)] || "账号池不可用")].filter(Boolean).join(" · ")}</p>
@@ -203,7 +204,8 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
-        const role = handoff?.priority ? "工具回传 · 优先 Liftgate" : asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
+        const priority = sessionPriority(diagnostics.session_priority);
+        const role = handoff?.priority ? "工具回传 · 优先 Liftgate" : priority?.promoted ? priority.label : asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
         const usageRow = event.liftgate_usage ? { ...row, liftgate_usage: event.liftgate_usage } : row;
         const counts = continuationUsage(usageRow, diagnostics) || (target === "liftgate-claude-code" && continuationUsage({ ...usageRow, id: eventId }, diagnostics));
         const reportedInput = [row.input_uncached_tokens, row.input_cached_tokens]

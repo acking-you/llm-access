@@ -6,6 +6,53 @@ const USAGE: &str = "llm-usage-2bc857c4-4ce8-45fa-8a15-a591bdf11a34";
 const MODEL: &str = "claude-opus-5-6";
 
 #[tokio::test(start_paused = true)]
+async fn compacted_batch_requires_verified_tools_and_keeps_new_system_notes_for_review() {
+    super::super::with_fixture("http://127.0.0.1:1", async {
+        let node = service().expect("fixture");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "one".parse().expect("session"));
+        let messages: Vec<_> = (0..9).map(|i| json!({
+            "role": if i%2==0 {"user"} else {"assistant"}, "content": format!("turn {i}")
+        })).collect();
+        let request = json!({"model":MODEL, "system":"project rules", "messages": messages,
+            "tools":[{"name":"Read","input_schema":{"type":"object"}}]});
+        let call=json!({"role":"assistant","content":[
+            {"type":"tool_use","id":"toolu_compact","name":"Read","input":{"path":"a"}}
+        ]});
+        let mut seen=Observations::default();
+        seen.observe(&call);
+        let reply=seen.tool_reply().expect("reply");
+        node.ledger.issuer("key",&headers,&request).await.commit(seen,"liftgate",Some(MODEL),USAGE);
+        node.affinity.prepare(&serde_json::to_vec(&request).expect("request"),"/v1/messages",MODEL)
+            .expect("prepare").seal(USAGE,"anonymous",reply);
+        let mut body=request;
+        body["messages"]=json!([
+            {"role":"user","content":[{"type":"text","text":"This session is being continued from a previous conversation that ran out of context.\nSummary: status."}]},
+            {"role":"system","content":"notes after compaction"},
+            call,
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_compact","content":"ok"},
+                 {"type":"text","text":"<system-reminder>follow project rules</system-reminder>"}]},
+            {"role":"system","content":[{"type":"text","text":"new rules","cache_control":{"type":"ephemeral"}}]}
+        ]);
+        for (pointer, replacement) in [
+            ("/system",json!("other project rules")),
+            ("/tools/0/name",json!("Other")),
+            ("/messages/0/content/0/text",json!("different prefix")),
+            ("/messages/2/content/0/input/path",json!("b")),
+            ("/messages/3/content/1/text",json!("unrelated new user input")),
+        ] {
+            let mut altered=body.clone();
+            *altered.pointer_mut(pointer).expect("test input")=replacement;
+            assert!(Continuation::claim("key",&headers,&altered,&[]).await.is_none(),"{pointer}");
+        }
+        assert!(Continuation::claim("different",&headers,&body,&[]).await.is_none());
+        let link=Continuation::claim("key",&headers,&body,&[]).await.expect("verified CC compaction");
+        assert_eq!(link.report()["reason"],"verified_compacted_batch");
+        assert!(Continuation::claim("key",&headers,&body,&[]).await.is_none());
+    }).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_one_verified_complete_fork_can_claim_a_pending_tool_batch() {
     super::super::with_fixture("http://127.0.0.1:1", async {
         let node = service().expect("fixture");

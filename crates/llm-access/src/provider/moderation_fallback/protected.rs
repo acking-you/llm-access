@@ -124,6 +124,7 @@ pub(super) fn session_reason(message: &str) -> Option<&'static str> {
     match message.trim() {
         BUSY | OCCUPIED => Some("instance_busy"),
         NO_TOOL_TURN => Some("tool_turn_missing"),
+        m if m.contains("Claude Code already received this tool result batch") => Some("already_received"),
         m if m.ends_with("Claude Code did not confirm delivery of the exact input") => Some("input_unconfirmed"),
         m if m.ends_with("Claude Code input preparation timed out before Enter. The prompt was not submitted") => Some("prepare_timeout"),
         m if m.ends_with("Claude Code input confirmation timed out after Enter. Delivery is unknown") => Some("ack_timeout"),

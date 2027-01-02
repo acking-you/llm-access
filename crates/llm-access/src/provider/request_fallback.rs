@@ -31,6 +31,8 @@ use super::{
     ProviderDispatchDeps,
 };
 
+mod affinity;
+pub(super) use affinity::Hint;
 mod graph_plan;
 mod sol;
 use graph_plan::Segment;
@@ -319,7 +321,7 @@ async fn dispatch_proxy(
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
     let endpoint = endpoint(parts.uri.path());
-    let (model, observed_tools) = {
+    let (model, observed_tools, affinity) = {
         let value = serde_json::from_slice::<Value>(&body).ok();
         let mut priority = parts.extensions.remove::<super::liftgate::Continuation>();
         if priority.is_none()
@@ -337,7 +339,7 @@ async fn dispatch_proxy(
                 .await;
             }
         }
-        if let Some(link) = priority.filter(|c| {
+        priority = priority.filter(|c| {
             c.eligible()
                 && super::moderation_fallback::ModerationFallbackConfig::for_key(
                     &config,
@@ -348,27 +350,72 @@ async fn dispatch_proxy(
                         .unwrap_or_default(),
                 )
                 .includes_grok()
-        }) {
-            if parts.extensions.get::<kiro::GraphAdmitted>().is_none() {
-                // Reuse the existing key/session limits, validation and global
-                // screening boundary. This extension never comes from HTTP.
-                parts.extensions.insert(link);
-                parts.extensions.insert(kiro::GraphEntry);
-                return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps)
-                    .await;
+        });
+        let model = value
+            .as_ref()
+            .and_then(|v| v["model"].as_str())
+            .map(str::to_owned);
+        let scope_headers = super::request_usage::handoff_headers(&parts.headers);
+        let ledger = super::liftgate::ledger()
+            .unwrap_or_else(|| deps.kiro_session_affinity.tool_ledger.clone());
+        let track = (model_fallback_configured || sol_enabled)
+            && endpoint.ends_with("/messages")
+            && key.fallback.review_pool.is_none()
+            && config.kiro_review_key_id.as_deref().map(str::trim) != Some(key.key_id.as_str())
+            && !super::moderation_fallback::is_moderation_fallback_hop(&parts.headers);
+        let mut affinity = parts.extensions.remove::<Hint>();
+        if affinity.is_none() && track {
+            if let Some(wire) = value.as_ref() {
+                affinity = Some(
+                    Hint::lookup(
+                        &deps.kiro_session_affinity,
+                        &ledger,
+                        &key.key_id,
+                        &scope_headers,
+                        wire,
+                        &chain.request_usage_event_id,
+                        priority.as_ref(),
+                    )
+                    .await,
+                );
             }
-            segments.push_front(segment);
-            segment = Segment::Continuation(link);
         }
-        let observed =
-            if let (Some(ledger), Some(value)) = (super::liftgate::ledger(), value.as_ref()) {
-                Some((ledger.issuer(&key.key_id, &super::request_usage::handoff_headers(&parts.headers), value).await, Default::default()))
-            } else {
-                None
-            };
-        (value.and_then(|v| v["model"].as_str().map(str::to_owned)), observed)
+        let mut ordered = segments;
+        ordered.push_front(segment);
+        let promoted = if let Some(link) = priority.as_ref() {
+            ordered.push_front(Segment::Continuation(link.clone()));
+            true
+        } else {
+            affinity.as_mut().is_some_and(|hint| {
+                hint.prioritize(&config, &key, model.as_deref().unwrap_or_default(), &mut ordered)
+            })
+        };
+        if promoted && parts.extensions.get::<kiro::GraphAdmitted>().is_none() {
+            // Re-enter only through ordinary admission. These extensions
+            // originate here, never in headers or caller-provided JSON.
+            if let Some(link) = priority {
+                parts.extensions.insert(link);
+            }
+            if let Some(hint) = affinity {
+                parts.extensions.insert(hint);
+            }
+            parts.extensions.insert(kiro::GraphEntry);
+            return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps).await;
+        }
+        segment = ordered.pop_front().expect("a resolved primary");
+        segments = ordered;
+        let observed = if let Some(wire) = value
+            .as_ref()
+            .filter(|_| track || super::liftgate::ledger().is_some())
+        {
+            Some((ledger.issuer(&key.key_id, &scope_headers, wire).await, Default::default()))
+        } else {
+            None
+        };
+        (model, observed, affinity)
     };
     let journal = Arc::new(ChainStore {
+        affinity,
         liftgate: parts.extensions.get::<kiro::GraphAdmitted>().map(|entry| entry.liftgate.clone()).unwrap_or_default(),
         observed_tools: Mutex::new(observed_tools),
         protocol_trace: Default::default(),
@@ -526,7 +573,8 @@ async fn dispatch_segment(
             kiro::dispatch(key,Request::from_parts(parts,Body::from(body.clone())),
                 deps.clone(),automatic.clone(),Some(link)).await
         },
-        Segment::Sol => sol::dispatch(key, parts, body.clone(), deps.clone(), automatic).await,
+        Segment::Sol | Segment::PreferredSol =>
+            sol::dispatch(key, parts, body.clone(), deps.clone(), automatic,matches!(segment,Segment::PreferredSol)).await,
         Segment::Native(node) => {
             automatic.kiro_level_retries = Arc::default();
             if let Some(node) = node {
@@ -542,7 +590,10 @@ async fn dispatch_segment(
             native_dispatch(key, Request::from_parts(parts, Body::from(body.clone())), deps.clone())
                 .await
         },
-        Segment::External(graph) => {
+        Segment::External(graph) | Segment::Selected(graph,_) => {
+            if let Segment::Selected(_,selection) = segment {
+                parts.extensions.insert(selection.clone());
+            }
             key.fallback.graph = graph.clone();
             kiro::dispatch(
                     key,
@@ -613,7 +664,7 @@ impl PendingFallback {
             let allows_failure = self.allows_failure(status.as_u16(), &error);
             let Self {
                 key,
-                parts,
+                mut parts,
                 body,
                 deps,
                 journal,
@@ -671,14 +722,21 @@ impl PendingFallback {
                 .unwrap_or_else(|| json!({}));
             if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
                 diagnostics.remove("chain_synthetic");
-                if matches!(segment,Segment::Continuation(_)) {
+                if matches!(segment,Segment::Continuation(_) | Segment::Selected(_,_) | Segment::PreferredSol) {
                     // The protected turn already has its own Usage attempt.
                     // Never attribute its receipt or provider to the retry.
                     diagnostics.retain(|k,_| matches!(k.as_str(),
                         "content_review"|"kiro_key_route"|"kiro_session"|"kiro_thinking_guard"));
                 }
             }
-            let failure_key = if segment.is_native() {
+            if matches!(segment,Segment::PreferredSol) {
+                automatic.sol = None;
+                automatic.pool = Arc::default();
+                automatic.kiro_level_retries = Arc::default();
+                automatic.trigger = if key.fallback.graph.as_ref().is_some_and(|g|g.start_from_graph) {"graph_entry"} else {"kiro_primary_error"};
+                parts.extensions.remove::<AutomaticRequest>();
+            }
+            let failure_key = if matches!(segment,Segment::Native(_)) {
                 "kiro_primary_failure"
             } else {
                 "graph_previous_failure"
@@ -862,7 +920,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             });
             let continue_stream = pending.key.fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
-            let retry_primary = pending.segment.is_native() && continue_stream
+            let retry_primary = pending.segment.is_native() && !matches!(pending.segment,Segment::PreferredSol) && continue_stream
                 && !first_output_timed_out
                 && first_output_deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
                 && !pending.upstream_refusal()
@@ -956,6 +1014,7 @@ struct RelayFailure {
 /// Collect attempts in memory; persist one complete request after all provider
 /// finalizers release their references. Account costs remain attempt-scoped.
 struct ChainStore {
+    affinity: Option<Hint>,
     liftgate: super::liftgate::Turn,
     observed_tools: Mutex<Option<(llm_access_handoff::Issuer, llm_access_handoff::Observations)>>,
     protocol_trace: super::upstream_protocol::Trace,

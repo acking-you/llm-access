@@ -8,6 +8,8 @@ import { contentChecks, denialRoute, reviewReceipts, reviewRecords, type ReviewR
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { liftgateDecision } from "../liftgate";
+import { sessionPriority } from "../live-usage";
+import { useLiveUsage } from "../use-live-usage";
 import { continuationUsage, recoverySummary, withNativeUsage } from "../usage-recovery";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
@@ -28,7 +30,7 @@ import {
   RefreshButton,
   StatStrip,
 } from "../components";
-import { gatewayApi, inventoryProviders, isInventoryProvider, type ArchiveScan, type InventoryProvider } from "../gateway-api";
+import { gatewayApi, inventoryProviders, isInventoryProvider, type ArchiveScan, type InventoryProvider, type UsageQuery } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
@@ -849,6 +851,9 @@ function hasTelemetryValue(value: JsonValue | undefined): boolean {
 }
 
 function streamPresentation(row: JsonObject): StreamPresentation {
+  if (row.live_state === "running") return {
+    shape: "实时", shapeTone: "info", outcome: "处理中", outcomeTone: "info", evidence: "等待请求结束",
+  };
   const status = numberValue(row.status_code);
   const statusOk = status >= 200 && status < 300;
   const signal = requestStreamSignal(row);
@@ -913,6 +918,11 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
+  const priority = sessionPriority(diagnostics.session_priority);
+  if (priority?.promoted) badges.push({
+    label: priority.label + (priority.resumed ? " · 恢复主链" : ""),
+    tone: priority.resumed ? "warning" : "info", title: priority.reason,
+  });
   const recovery = recoverySummary(diagnostics);
   if (recovery) badges.push(recovery);
   const physical = protocolName(diagnostics.upstream_protocol);
@@ -1028,6 +1038,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
 
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
+  if (row.live_state === "running") return [{ label: "处理中", tone: "info", title: "请求尚未结束" }];
+  if (row.live_state === "completed") badges.push({ label: "实时摘要", tone: "info", title: "请求已结束，等待与入库记录合并" });
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const chainRole = requestChainRole(row);
   if (chainRole) badges.push({ label: chainRole, tone: "info", title: asObject(diagnostics.request_chain).record_kind === "request" ?
@@ -1666,13 +1678,32 @@ function UsageDetail(props: {
   const runtime = kiroRuntimePresentation(detail);
   const fallback = moderationFallback(detail);
   const originalId = originalUsageId(detail);
+  const snapshotOnly = detail.live_snapshot === true || detail.recent_refusal_snapshot === true;
+  const priority = sessionPriority(diagnostics.session_priority);
+  if (detail.live_state === "running") return (
+    <div className="console-usage-detail">
+      <header className="console-usage-detail-head">
+        <div>
+          <Pill tone="info">处理中</Pill>
+          <h2>{text(detail.key_name)} · {model.requested || "—"}</h2>
+          <p>{formatTime(detail.created_at)} · {text(detail.endpoint)}</p>
+        </div>
+        <button type="button" className="icon-btn ghost" aria-label="关闭详情" onClick={props.onClose}><X size={16} /></button>
+      </header>
+      <div className="console-usage-detail-links"><span>Usage ID</span><CopyValue value={detail.id} label="Usage ID" /></div>
+      <div className="usage-payload-status">
+        <span role="status">等待请求结束<small>收到回执后显示实际路由、耗时和用量。</small></span>
+        <button type="button" className="ghost" disabled={props.loading} onClick={() => props.onOpenEvent(text(detail.id))}>刷新详情</button>
+      </div>
+    </div>
+  );
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
         <div>
           <span className="console-eyebrow">REQUEST INSPECTOR</span>
           <h2>{text(detail.key_name)} · {model.requested || "—"}</h2>
-          <p className="mono">{text(detail.request_method)} {text(detail.request_url)}</p>
+          <p className="mono">{text(detail.request_method)} {text(snapshotOnly ? detail.endpoint : detail.request_url)}</p>
         </div>
         <button type="button" className="icon-btn ghost" aria-label="关闭详情" title="关闭详情" onClick={props.onClose}><X size={16} /></button>
       </header>
@@ -1686,13 +1717,25 @@ function UsageDetail(props: {
       <ReviewRouteDetail event={detail} diagnostics={diagnostics} />
       {(!props.loading || diagnostics.harness != null) &&
         <UsageHarnessDetail diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
-      {detail.recent_refusal_snapshot === true && (
+      {snapshotOnly && (
         <div className="usage-payload-status">
-          <span role="status">已完成 · 日志同步中<small>当前显示拒答与最终路由快照。入库后可按权限读取完整详情。</small></span>
+          <span role="status">已完成 · 日志同步中<small>当前显示实时摘要。入库后可按权限读取完整详情。</small></span>
           <button type="button" className="ghost" disabled={props.loading} onClick={() => props.onOpenEvent(text(detail.id))}>刷新详情</button>
         </div>
       )}
-      {!deniedHarness && detail.recent_refusal_snapshot !== true && props.detail.payload_deferred === true && (
+      {priority && <DetailSection title="会话选路">
+        <div className="usage-priority">
+          <div><Pill tone={priority.resumed ? "warning" : "info"}>{priority.label}</Pill>
+            {priority.status && <strong>HTTP {priority.status}</strong>}
+            {priority.completed && <span>最终由 {priority.completed} 完成</span>}</div>
+          <p>{priority.reason}{priority.age != null && ` · 距上轮 ${formatDuration(priority.age)}`}</p>
+          {priority.resumed && <p>已回到主链{priority.excluded && `，本轮跳过已尝试的 ${priority.target}`}。</p>}
+          {priority.degraded && <p>共享会话记录暂不可用</p>}
+          {priority.source && priority.source !== detail.id &&
+            <button type="button" className="ghost" onClick={() => props.onOpenEvent(priority.source)}>查看上轮 Usage</button>}
+        </div>
+      </DetailSection>}
+      {!deniedHarness && !snapshotOnly && props.detail.payload_deferred === true && (
         <div className="usage-payload-status">
           <span role="status">
             {payload.failed ? "原文读取失败，仍可查看请求链" : payload.busy ? "正在读取原文…" :
@@ -1855,7 +1898,7 @@ function UsageDetail(props: {
       </DetailSection>
 
       <div ref={payloadSection} />
-      {detail.recent_refusal_snapshot !== true && <DetailSection title={detail.payload_deferred ? "请求头" : "消息与 Headers"}>
+      {!snapshotOnly && <DetailSection title={detail.payload_deferred ? "请求头" : "消息与 Headers"}>
         <div className="console-payload-grid">
           {!detail.payload_deferred && <CopyBlock title="Last message" value={detail.last_message_content} />}
           <CopyBlock title="Request headers" value={detail.request_headers_json} />
@@ -1863,7 +1906,7 @@ function UsageDetail(props: {
         </div>
       </DetailSection>}
 
-      {!deniedHarness && detail.recent_refusal_snapshot !== true && <DetailSection title="完整请求与响应">
+      {!deniedHarness && !snapshotOnly && <DetailSection title="完整请求与响应">
         {detail.payload_deferred ? <div className="usage-payload-status">
           <span>{payload.busy ? "正在读取原文…" : payload.failed ? "读取失败" : "消息、请求体和响应体尚未加载"}</span>
           <button type="button" className="ghost" onClick={payload.busy ? payload.release : payload.load}>
@@ -1959,9 +2002,7 @@ export function UsagePage() {
   const keyCache = useRef<Record<string, JsonObject[]>>({});
 
   const [scan, setScan] = useState<ArchiveScan | null>(null);
-  const fetchUsage = useCallback((signal: AbortSignal) => {
-    setScan(null);
-    return gatewayApi.usage({
+  const query = useMemo<UsageQuery>(() => ({
       provider: applied.provider,
       harness: applied.harness,
       harness_signature: applied.signature,
@@ -1977,9 +2018,13 @@ export function UsagePage() {
       source: applied.source,
       start_ms: startTime(applied),
       end_ms: timestamp(applied.end),
-    }, signal, setScan);
-  }, [applied, offset]);
+    }), [applied, offset]);
+  const fetchUsage = useCallback((signal: AbortSignal) => {
+    setScan(null);
+    return gatewayApi.usage(query, signal, setScan);
+  }, [query]);
   const { load, loading, error, setError } = useConsoleLoad(fetchUsage, setSnapshot);
+  const live = useLiveUsage(query, snapshot, load);
   const { filterOptions, suggestionProps } = useUsageSuggestions(draft, loading || detailLoading);
 
   useEffect(() => {
@@ -2029,6 +2074,11 @@ export function UsagePage() {
     setError(null);
     setSelected(row);
     setDetail(row);
+    if (row.live_snapshot === true && !related) {
+      detailRequest.current = null;
+      setDetailLoading(false);
+      return;
+    }
     setDetailLoading(true);
     try {
       const next = await gatewayApi.usageDetail(text(row.id, ""), controller.signal);
@@ -2075,7 +2125,19 @@ export function UsagePage() {
     if (id) void openDetail({ id }, true);
   };
 
-  const events = useMemo(() => listAt(snapshot, "events"), [snapshot]);
+  const events = live.events;
+  const indexedDetail = useRef<JsonObject | null>(null);
+  useEffect(() => {
+    if (!detail?.live_snapshot || detailLoading) return;
+    const current = events.find(row => row.id === detail.id);
+    if (!current || current === detail) return;
+    if (current.live_snapshot === true) {
+      if (detail.live_state === "running" && current.live_state === "completed") setDetail(current);
+    } else if (indexedDetail.current !== current) {
+      indexedDetail.current = current;
+      void openDetail(current, true);
+    }
+  }, [events, detail, detailLoading, openDetail]);
   const attribution = useMemo(() => events.map(row => {
     const diagnostics = parseJsonObject(row.routing_diagnostics_json);
     return { info: readHarness(diagnostics), diagnostics, eventId: text(row.id, "") };
@@ -2279,6 +2341,17 @@ export function UsagePage() {
 
       <div className={`console-usage-workspace ${selected ? "with-detail" : ""}`}>
         <Panel title="请求日志" flush className="console-usage-list-panel">
+          {live.enabled && <div className="usage-live-bar" data-online={!live.offline && !live.paused}>
+            <strong><Activity size={15} />{live.paused ? "已暂停" : live.offline ? "实时连接中断" : "实时更新"}</strong>
+            <span>{live.running} 条处理中 · {live.pending} 条实时摘要</span>
+            <small>首页按 ID 合并，统计与分页只计已入库请求</small>
+            <div>
+              {(live.more || live.expanded) && <button type="button" className="ghost" disabled={live.paused}
+                onClick={() => live.setExpanded(!live.expanded)}>{live.expanded ? "收起实时记录" : "更多实时记录"}</button>}
+              <button type="button" className="ghost" onClick={() => live.setPaused(!live.paused)}>
+                {live.paused ? "继续实时" : "暂停实时"}</button>
+            </div>
+          </div>}
           <UsageHarnessBar snapshot={snapshot} applied={applied} loading={loading || !!error}
             rows={attribution}
             onScope={selectScope} onExample={id => void openDetail({ id }, true)} />
@@ -2292,6 +2365,7 @@ export function UsagePage() {
               <thead><tr><th>客户端 / 时间</th><th>Key / 账号</th><th>模型</th><th>状态与特殊标记</th><th>Dispatch 缓存</th><th>请求形态 / 结束</th><th className="num">延迟</th><th className="num" title="Input / Cache / Output">输入/缓存/输出</th><th className="num" title="Billable / Credits">计费 / 积分</th></tr></thead>
               <tbody>
                 {events.map((row, index) => {
+                  const running = row.live_state === "running";
                   const badges = rowBadges(row);
                   const fallback = moderationFallback(row);
                   const model = modelPresentation(row);
@@ -2306,7 +2380,7 @@ export function UsagePage() {
                   const { info, diagnostics } = attribution[index];
                   const continuation = !cursorTokens && continuationUsage(row, diagnostics);
                   return (
-                    <tr key={text(row.id, String(index))} data-harness={info.id} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
+                    <tr key={text(row.id, String(index))} data-harness={info.id} data-live={text(row.live_state, "")} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="客户端 / 时间">
                         <div className="harness-identity"><HarnessBadge info={info} />
                           <HarnessSummary info={info} />
@@ -2317,10 +2391,10 @@ export function UsagePage() {
                       <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
                       <td data-label="模型"><strong className="mono" title={model.requested}>{model.requested || "—"}</strong><span title={model.mapped ? model.effective : undefined}>{model.mapped ? `→ ${fallback?.role === "source" && fallback.targetProvider ? `${fallback.targetProvider} · ` : ""}${model.effective} · ` : ""}{text(row.endpoint)}</span>{originalId && originalId !== row.id ? <button type="button" className="ghost" onKeyDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); void openDetail({ id: originalId }, true); }}>查看原始 Usage</button> : originalId ? <span>原始请求</span> : null}</td>
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{fallback?.reviewId ? <span className="mono usage-fallback-review" title={fallback.reviewId || "未记录 Review ID"}>Review · {fallback.reviewId ? `${fallback.reviewId.slice(0, 12)}${fallback.reviewId.length > 12 ? "…" : ""}` : "未记录"}</span> : null}{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
-                      <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
+                      <td data-label="Dispatch 缓存">{running ? <span>—</span> : cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
-                      <td data-label="延迟" className="num"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="出站首段 SSE" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
-                      <td data-label="输入/缓存/输出" className="num">{deniedHarness ? <span>未调用模型</span> : continuation ? <>
+                      <td data-label="延迟" className="num">{running ? <span>等待结束</span> : <><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="出站首段 SSE" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</>}</td>
+                      <td data-label="输入/缓存/输出" className="num">{running ? <span>等待回执</span> : deniedHarness ? <span>未调用模型</span> : continuation ? <>
                         {continuation.kind !== "unknown" && <div className="usage-token-triplet">
                           <span title="回复普通输入"><i>I</i>{compactNumber(continuation.input)}</span>
                           <span title="回复缓存读取"><i>R</i>{compactNumber(continuation.read)}</span>
@@ -2329,7 +2403,7 @@ export function UsagePage() {
                         </div>}
                         <span>{continuation.label}</span>
                       </> : cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
-                      <td data-label="计费 / 积分" className="num">{deniedHarness ? <span>未计费</span> : <>
+                      <td data-label="计费 / 积分" className="num">{running ? <span>—</span> : deniedHarness ? <span>未计费</span> : <>
                         <strong className="tabular">{continuation ? continuation.kind === "shared" ? "已合并计量" : "—" : cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong>
                         <span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span>
                       </>}</td>

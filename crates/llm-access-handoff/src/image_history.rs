@@ -111,11 +111,52 @@ pub fn message_fingerprint(messages: &[Value]) -> Option<[u8; 32]> {
     fingerprint(messages, |_, _| {})
 }
 
+/// Identify an ordered result batch with optional Claude Code notes. A
+/// note is not a tool result or evidence of ownership. Both the issuer
+/// ledger and the receiving session must independently verify the calls.
+pub fn tool_return(tail: &[Value]) -> Option<usize> {
+    let mut results = 0;
+    let mut notes = 0usize;
+    for msg in tail {
+        match msg["role"].as_str()? {
+            "user" => {
+                let content = msg["content"].as_array()?;
+                if content.is_empty() {
+                    return None;
+                }
+                for block in content {
+                    if notes == 0
+                        && block["type"] == "tool_result"
+                        && block["tool_use_id"].is_string()
+                    {
+                        results += 1;
+                    } else if results > 0 && block["type"] == "text" {
+                        let s = block["text"].as_str()?.trim();
+                        if !s.starts_with("<system-reminder>") || !s.ends_with("</system-reminder>")
+                        {
+                            return None;
+                        }
+                        notes = notes.saturating_add(s.len());
+                    } else {
+                        return None;
+                    }
+                }
+            },
+            "system" | "developer" if results > 0 => {
+                let note = plain_text(&msg["content"])?;
+                notes = notes.saturating_add(note.len().max(1));
+            },
+            _ => return None,
+        }
+    }
+    (results > 0 && notes <= 1024 * 1024).then_some(results)
+}
+
 /// No Debug or Serialize. Only the approved loopback header may carry these.
 pub struct ImageHistory {
     messages: usize,
     full: [u8; 32],
-    parent: Option<[u8; 32]>,
+    parent: Option<(usize, [u8; 32])>,
     prefixes: Vec<[u8; 32]>,
 }
 
@@ -125,28 +166,24 @@ impl ImageHistory {
     /// call ID and argument before it can attest that batch.
     pub fn capture(input: &Value) -> Option<Self> {
         let messages = input["messages"].as_array()?;
-        let parent_len = match messages.as_slice() {
-            [prefix @ .., calls, reply]
-                if calls["role"] == "assistant"
-                    && reply["role"] == "user"
-                    && calls["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|b| b["type"] == "tool_use"))
-                    && reply["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|b| b["type"] == "tool_result")) =>
-            {
-                Some(prefix.len())
-            },
-            _ => None,
-        };
+        // A trailing system/developer notice must not displace the
+        // assistant boundary. The full digest still includes every note.
+        let parent_len = messages
+            .iter()
+            .rposition(|m| m["role"] == "assistant")
+            .filter(|&at| {
+                messages[at]["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|b| b["type"] == "tool_use"))
+                    && tool_return(&messages[at + 1..]).is_some()
+            });
         let mut parent = None;
         let mut prefixes = Vec::with_capacity(messages.len().min(MAX_PREFIXES));
         let full = fingerprint(messages, |index, state| {
             if index < MAX_PREFIXES || parent_len == Some(index) {
                 let snapshot = state.clone().finalize().into();
                 if parent_len == Some(index) {
-                    parent = Some(snapshot);
+                    parent = Some((index, snapshot));
                 }
                 if index < MAX_PREFIXES {
                     prefixes.push(snapshot);
@@ -167,8 +204,8 @@ impl ImageHistory {
             None
         } else if len == total {
             Some(self.full)
-        } else if total.checked_sub(2) == Some(len) && self.parent.is_some() {
-            self.parent
+        } else if let Some((_, hash)) = self.parent.filter(|(at, _)| *at == len) {
+            Some(hash)
         } else {
             self.prefixes.get(len).copied()
         }
@@ -179,7 +216,9 @@ impl ImageHistory {
             return None;
         }
         let hex = |v: [u8; 32]| format!("{:x}", sha2::digest::Output::<Sha256>::from(v));
-        Some(json!({"messages":self.messages,"full":hex(self.full),"parent":self.parent.map(hex),
-             "input":input,"retained":retained}))
+        Some(
+            json!({"messages":self.messages,"full":hex(self.full),"parent":self.parent.map(|(_,hash)| hex(hash)),
+             "input":input,"retained":retained}),
+        )
     }
 }

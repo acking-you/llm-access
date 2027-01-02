@@ -11,12 +11,14 @@ pub(in crate::provider) enum Segment {
     Continuation(super::super::liftgate::Continuation),
     Native(Option<Value>),
     Sol,
+    PreferredSol,
     External(Option<FallbackGraph>),
+    Selected(Option<FallbackGraph>, super::super::moderation_fallback::priority::Selection),
 }
 
 impl Segment {
     pub(in crate::provider) fn is_native(&self) -> bool {
-        matches!(self, Self::Native(_) | Self::Sol)
+        matches!(self, Self::Native(_) | Self::Sol | Self::PreferredSol)
     }
 }
 

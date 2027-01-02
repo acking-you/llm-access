@@ -5,6 +5,7 @@ mod chain;
 mod custom_service;
 mod graph;
 mod grok_quota;
+pub(super) mod priority;
 mod protected;
 mod review_route;
 use std::{io, sync::Arc, time::Duration};
@@ -319,20 +320,26 @@ pub(super) async fn dispatch_moderation_fallback(input: ModerationFallbackInput)
 
 pub(super) async fn dispatch_continuation(
     mut input: ModerationFallbackInput,
-    link: &liftgate::Continuation,
+    link: Option<&liftgate::Continuation>,
 ) -> Response {
-    merge_routing_diagnostics_json(
-        &mut input.usage_meta,
-        &json!({"liftgate_affinity":link.report()}).to_string(),
-    );
-    let handoff = if input.config.includes_grok() && link.eligible() {
+    if let Some(link) = link {
+        merge_routing_diagnostics_json(
+            &mut input.usage_meta,
+            &json!({"liftgate_affinity":link.report()}).to_string(),
+        );
+    }
+    let handoff = if input.config.includes_grok() && link.is_none_or(liftgate::Continuation::eligible) {
         protected::before_grok(&mut input).await
     } else {
         None
     };
-    let Some(mut handoff) = handoff.filter(|h| link.target() == h.approved.model) else {
+    let Some(mut handoff) = handoff.filter(|h| link.is_none_or(|l| l.target() == h.approved.model))
+    else {
         input.config.provider_type = liftgate::PROVIDER.into();
-        input.config.model = link.target().to_owned();
+        input.config.model = link.map_or_else(
+            || input.original_model.clone().unwrap_or_default(),
+            |l| l.target().to_owned(),
+        );
         input.config.base_url.clear();
         let trace = new_moderation_fallback_trace(&input);
         let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
@@ -347,7 +354,7 @@ pub(super) async fn dispatch_continuation(
         .await;
     };
     if let Some(node) = handoff.target.node.as_mut() {
-        node.stage_id = "tool-continuation".into();
+        node.stage_id = if link.is_some() {"tool-continuation"} else {"session-continuation"}.into();
         node.policy.retries = 0;
     }
     // This one physical attempt is an extra segment ahead of the configured

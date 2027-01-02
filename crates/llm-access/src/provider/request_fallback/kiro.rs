@@ -14,7 +14,7 @@ use super::{
 /// available. A catalog choice or a local RPM refusal alone proves no send.
 pub(super) fn observe_model(event: &mut UsageEvent, detail: &Value) {
     if event.mapped_model.is_some()
-        || detail["sol_pool_fallback"]["terminal"] == true
+        || detail["sol_pool_fallback"].is_object()
         || !(detail["kiro_catalog_discovery"]["substitute"].is_object()
             || detail["kiro_policy_fallback"]["triggered"] == true)
     {
@@ -250,6 +250,13 @@ pub(super) async fn dispatch(
     }).to_string());
     let mut fallback =
         ModerationFallbackConfig::for_key(&config, &key, model.as_deref().unwrap_or_default());
+    use super::super::moderation_fallback::priority::Selection;
+    let selection = parts
+        .extensions
+        .get::<Selection>()
+        .cloned()
+        .unwrap_or_default();
+    fallback.select(&selection);
     fallback.stopped = Some(automatic.stopped);
     fallback.progress = Some(automatic.progress);
     let capture_success_details = automatic.diagnostics["kiro_key_route"]
@@ -257,7 +264,8 @@ pub(super) async fn dispatch(
         .as_bool()
         .unwrap_or(false);
     let input = ModerationFallbackInput {
-        liftgate: automatic.liftgate.route(&deps, &config.fallback_model_mappings),
+        liftgate: if matches!(selection,Selection::Prefer(_)) { None }
+            else { automatic.liftgate.route(&deps, &config.fallback_model_mappings) },
         key,
         provider_type: ProviderType::Kiro,
         endpoint: "/v1/messages".into(),
@@ -274,9 +282,12 @@ pub(super) async fn dispatch(
         review_id: String::new(),
         review_diagnostics: None,
     };
-    if let Some(link) = continuation {
-        return Box::pin(super::super::moderation_fallback::dispatch_continuation(input, link))
-            .await;
+    if continuation.is_some() || matches!(selection, Selection::Protected) {
+        return Box::pin(super::super::moderation_fallback::dispatch_continuation(
+            input,
+            continuation,
+        ))
+        .await;
     }
     Box::pin(dispatch_moderation_fallback(input)).await
 }

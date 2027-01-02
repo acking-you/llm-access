@@ -264,6 +264,10 @@ export const gatewayApi = {
       progress,
     );
   },
+  liveUsage: ({ provider, ...query }: UsageQuery, limit: number, since: string, signal: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-gateway/usage${queryString({
+      ...query, provider_type: provider || undefined, view: "live", since: since || undefined, limit, offset: 0,
+    })}`, { signal }, { readBody: true, timeoutMs: 8000 }),
   usageDetail: (id: string, signal?: AbortSignal) =>
     request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}?view=inspect`,
       { signal }, { readBody: true }),

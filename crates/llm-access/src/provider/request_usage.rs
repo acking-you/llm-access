@@ -193,8 +193,7 @@ impl NativeTools {
 }
 
 pub(super) struct RequestUsage {
-    pub(super) recent_refusals:
-        std::sync::OnceLock<Arc<crate::usage_query::recent::RecentRefusals>>,
+    pub(super) recent_usage: std::sync::OnceLock<Arc<crate::usage_query::recent::RecentUsage>>,
     native_tools: std::sync::OnceLock<Arc<NativeTools>>,
     receipts: Receipts,
     pub id: String,
@@ -257,7 +256,7 @@ impl RequestUsage {
         let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
             native_tools: std::sync::OnceLock::new(),
-            recent_refusals: Default::default(),
+            recent_usage: Default::default(),
             receipts: Receipts::new(id.clone()),
             handoff: Arc::new(handoff::Evidence::new(id.clone(), headers)),
             id,
@@ -419,6 +418,42 @@ impl RequestUsage {
         }
         Ok(())
     }
+    pub(super) fn mark_running(
+        &self,
+        key: &AuthenticatedKey,
+        requested: Option<super::instructions::RequestedModel>,
+    ) {
+        let Some(book) = self.recent_usage.get() else {
+            return;
+        };
+        let Some(provider) = ProviderType::from_storage_str(&key.provider_type) else {
+            return;
+        };
+        let harness = self.harness_receipt();
+        let model = requested
+            .map(|m| m.0)
+            .or_else(|| harness["rewrite"]["model"].as_str().map(str::to_owned));
+        let event = UsageEvent {
+            event_id: self.id.clone(),
+            created_at_ms: chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_sub(self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64),
+            provider_type: provider,
+            key_id: key.key_id.clone(),
+            key_name: key.key_name.clone(),
+            endpoint: self.uri.path().to_owned(),
+            request_method: self.method.to_string(),
+            model,
+            usage_missing: true,
+            credit_usage_missing: true,
+            routing_diagnostics_json: Some(json!({"harness":harness}).to_string()),
+            ..Default::default()
+        };
+        if let Some(snapshot) = crate::usage_query::recent::RecentUsage::running(&event) {
+            book.publish(snapshot);
+        }
+    }
+
     pub async fn record_unhandled(
         &self,
         store: Arc<dyn ControlStore>,
@@ -502,6 +537,10 @@ impl RequestUsage {
             event.credit_usage_missing = true;
         }
         self.receipts.annotate(&mut event);
+        let snapshot = self.recent_usage.get().and_then(|book| {
+            crate::usage_query::recent::RecentUsage::prepare(&event)
+                .map(|item| (book.clone(), item))
+        });
         if self.admission_error.get().is_some() {
             // The audit already owns a producer lease, so detached audit work
             // stays bounded. Returning the timeout must not wait on the writer.
@@ -511,6 +550,8 @@ impl RequestUsage {
                 let usage_id = event.event_id.clone();
                 if let Err(error) = store.apply_usage_rollup_reserved(event, lease).await {
                     tracing::error!(%usage_id, %error, "failed to record admission rejection");
+                } else if let Some((book, item)) = snapshot {
+                    book.publish(item);
                 }
             });
             return;
@@ -521,7 +562,16 @@ impl RequestUsage {
         {
             tracing::error!(usage_id=%self.id, %error, "failed to record rejected request");
         } else {
+            if let Some((book, item)) = snapshot {book.publish(item);}
             self.recorded.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for RequestUsage {
+    fn drop(&mut self) {
+        if let Some(book) = self.recent_usage.get() {
+            book.remove_running(&self.id);
         }
     }
 }
@@ -624,13 +674,14 @@ impl llm_access_core::store::native::ControlStore for RequestUsageStore {
             self.context.annotate_instructions(&mut event);
             self.context.receipts.annotate(&mut event);
         }
-        let snapshot = (event.event_id == self.context.id)
-            .then(|| crate::usage_query::recent::RecentRefusals::prepare(&event))
-            .flatten();
+        let snapshot = (event.event_id == self.context.id
+            && self.context.recent_usage.get().is_some())
+        .then(|| crate::usage_query::recent::RecentUsage::prepare(&event))
+        .flatten();
         self.inner
             .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
             .await?;
-        if let (Some(book), Some(snapshot)) = (self.context.recent_refusals.get(), snapshot) {
+        if let (Some(book), Some(snapshot)) = (self.context.recent_usage.get(), snapshot) {
             book.publish(snapshot);
         }
         Ok(())

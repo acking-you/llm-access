@@ -469,6 +469,13 @@ impl ChainStore {
             if let (Some((issuer, seen)), Some(last)) =
                 (self.observed_tools.get_mut().take(), attempt_details.last_mut())
             {
+                if let Some(affinity) = self.affinity.as_mut().filter(|_| {
+                    event.stream.stream_completed_cleanly != Some(false)
+                        && event.stream.downstream_disconnect != Some(true)
+                        && event.error_class.is_none()
+                }) {
+                    affinity.complete(last,&self.root.request_usage_event_id,seen.expects_result());
+                }
                 handoff::record(issuer, seen, &mut event, last, &self.root.request_usage_event_id,&self.liftgate);
             }
         }
@@ -553,6 +560,9 @@ impl ChainStore {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        if let Some(hint) = &self.affinity {
+            diagnostics["session_priority"] = hint.diagnostics(&mut attempt_details);
+        }
         if let Some(base) = self
             .base
             .routing_diagnostics_json

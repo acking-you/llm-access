@@ -33,6 +33,7 @@ const reuseReasons = {
   verified_checkpoint: "已核验检查点", no_checkpoint: "无匹配检查点", ambiguous: "分支不唯一",
   foreign_results: "工具来自其他上游", no_text_boundary: "没有已完成的文字回复", large_delta: "新增内容超过直贴阈值",
   expired_tool_results: "原会话已释放，核验迟到的工具结果后恢复",
+  compacted_tool: "客户端已压缩历史，核验原调用后接回等待会话",
   auxiliary_history: "旁路任务只读历史，保留主会话的工具等待",
 };
 const files = {
@@ -89,13 +90,14 @@ const gatewayMismatches = {
 };
 const peerMismatches = {
   no_waiter: "当前会话没有匹配的待回传工具",
+  already_received: "这批工具结果已经接收，请从最新回复继续",
   model_changed: "目标模型已变化",
   instructions_changed: "会话指令已变化",
   response_mismatch: "上一条响应未匹配",
   prefix_changed: "会话历史前缀不一致",
   proof_missing: "缺少裁剪前的历史校验信息",
   issuer_mismatch: "未验证原工具调用的来源",
-  parent_mismatch: "裁剪前的历史指纹不一致",
+  parent_mismatch: "来源请求或裁剪前的历史指纹不一致",
   history_length: "历史轮数或新增消息数不符",
   batch_changed: "工具名称、参数或调用 ID 不符",
   not_results_only: "工具回传混入了其他内容",
